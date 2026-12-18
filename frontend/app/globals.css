@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #f6f7fa;
+  --color-surface: #ffffff;
+  --color-ink: #18253a;
+  --color-muted: #617086;
+  --color-line: #e1e7ed;
+  --color-brand: #176d66;
+  --color-brand-hover: #125750;
+  --color-brand-soft: #e5f4f0;
+  --color-success: #21734c;
+  --color-success-soft: #e5f4eb;
+  --color-warning: #95600c;
+  --color-warning-soft: #fff3d9;
+  --color-danger: #a83242;
+  --color-danger-soft: #fcebee;
+  --font-sans: Arial, Helvetica, sans-serif;
+}

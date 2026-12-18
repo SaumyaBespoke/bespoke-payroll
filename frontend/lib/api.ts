@@ -1,0 +1,70 @@
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+export async function request<T>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<T> {
+  const response = await fetch("/api/payroll/" + path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    if (response.status === 401)
+      window.dispatchEvent(new Event("payroll-session-expired"));
+    const error = await response.json().catch(() => ({}));
+    const detail =
+      typeof error.detail === "string"
+        ? error.detail
+        : Array.isArray(error.detail)
+          ? error.detail.map((item: { msg: string }) => item.msg).join(", ")
+          : "Request failed";
+    throw new ApiError(response.status, detail);
+  }
+  return response.json();
+}
+export async function pdf(path: string) {
+  const response = await fetch("/api/payroll/" + path, { cache: "no-store" });
+  if (!response.ok) {
+    if (response.status === 401)
+      window.dispatchEvent(new Event("payroll-session-expired"));
+    const error = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, error.detail || "Unable to open PDF");
+  }
+  return URL.createObjectURL(await response.blob());
+}
+export function download(url: string, name: string) {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+export const query = (values: Record<string, string | number>) =>
+  new URLSearchParams(
+    Object.entries(values).map(([key, value]) => [key, String(value)]),
+  ).toString();
+export function today() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+export const month = () => today().slice(0, 7);
+export const label = (text: string) => text.replaceAll("_", " ");
+export const money = (value: string | null | undefined) =>
+  value == null
+    ? "—"
+    : Number.isFinite(Number(value))
+      ? new Intl.NumberFormat("en-IN", {
+          style: "currency",
+          currency: "INR",
+          maximumFractionDigits: 2,
+        }).format(Number(value))
+      : value;
