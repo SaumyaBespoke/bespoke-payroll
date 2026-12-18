@@ -9,3 +9,5 @@ node_modules/
 .next/
 out/
 *.tsbuildinfo
+/payslips/output/
+/backend/payslips/output/
