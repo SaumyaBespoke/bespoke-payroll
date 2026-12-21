@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { Plus, Search } from "lucide-react";
+import { useEffect, useState } from "react";
+import { RefreshCw, ChevronRight } from "lucide-react";
+import { PdfPreview } from "../components/pdf-preview";
 import {
   Button,
   Card,
@@ -10,10 +11,13 @@ import {
   Empty,
   Table,
   td,
+  Badge,
+  Select,
 } from "../components/ui";
 import { useAction, useQuery } from "../lib/hooks";
-import { request, query } from "../lib/api";
-import type { Employee, DirectoryEmployee } from "../lib/types";
+import { request, query, pdf, download, money, month } from "../lib/api";
+import { listRuns, employeePayslips, getPayrollReadiness, readinessLabels } from "../lib/payroll-data";
+import type { Employee } from "../lib/types";
 import {
   CompensationForm,
   MonthlyItems,
@@ -29,16 +33,30 @@ export function Employees() {
           query({ offset, limit: 25, ...(search ? { search } : {}) }),
       ),
     [search, offset],
+    "employees-page",
   );
+  const payrollMonth = month();
+  const readiness = useQuery(() => getPayrollReadiness(payrollMonth), [payrollMonth], "payroll-readiness");
+  const readinessByEmployee = new Map(readiness.data?.employees.map(item => [item.employee_id, item]));
   const [modal, setModal] = useState<
-    "directory" | "profile" | "compensation" | "items" | "tax" | null
+    | "profile"
+    | "compensation"
+    | "items"
+    | "tax"
+    | "history"
+    | null
   >(null);
   const [employee, setEmployee] = useState<Employee>();
-  const [directory, setDirectory] = useState<DirectoryEmployee>();
+  const [savedMessage, setSavedMessage] = useState("");
+  const sync = useAction();
   function open(item: Employee, mode: typeof modal) {
+    setSavedMessage("");
     setEmployee(item);
-    setDirectory(undefined);
     setModal(mode);
+  }
+  function saved(message: string) {
+    setSavedMessage(message);
+    data.refresh();
   }
   return (
     <>
@@ -46,14 +64,10 @@ export function Employees() {
         title="Employees"
         description="Manage employee profiles, compensation and monthly payroll inputs."
         actions={
-          <Button
-            onClick={() => {
-              setDirectory(undefined);
-              setEmployee(undefined);
-              setModal("directory");
-            }}
-          >
-            <Plus size={18} /> Link employee
+          <Button disabled={sync.busy} onClick={() => sync.run(async () => {
+            await request<{added: number; updated: number}>("employees/sync", "POST");
+          }, "Employee synchronization completed")}>
+            <RefreshCw size={17} /> {sync.busy ? "Synchronizing..." : "Sync employees"}
           </Button>
         }
       />
@@ -69,43 +83,48 @@ export function Employees() {
             }}
           />
         </div>
+        {sync.error && <Notice error>{sync.error}</Notice>}
+        {sync.message && <Notice>{sync.message}</Notice>}
+        {savedMessage && !modal && <Notice>{savedMessage}</Notice>}
         {data.error && <Notice error>{data.error}</Notice>}
-        <Table headers={["Employee", "Department", "Designation", "Actions"]}>
-          {data.data?.employees.map((item) => (
+        {readiness.error && <Notice error>{readiness.error}</Notice>}
+        <p className="mb-3 text-xs text-muted">Payroll readiness for {new Date(payrollMonth + "-01T12:00:00").toLocaleDateString("en-IN", { month: "long", year: "numeric" })}</p>
+        <Table headers={["Employee", "Department", "Designation", "Payroll readiness", "Actions"]}>
+          {data.data?.employees.map((item) => {
+            const status = readinessByEmployee.get(item.employee_id)?.status;
+            const setupTab = status === "salary_required" ? "compensation" : status === "tax_profile_required" || status === "employment_date_mismatch" ? "tax" : "profile";
+            return (
             <tr key={item.employee_id}>
               <td className={td}>
                 <div className="font-semibold">{item.full_name}</div>
                 <div className="text-xs text-muted">{item.employee_code}</div>
+                {item.work_email && (
+                  <div className="text-xs text-muted">{item.work_email}</div>
+                )}
               </td>
               <td className={td}>{item.department ?? "—"}</td>
               <td className={td}>{item.designation ?? "—"}</td>
               <td className={td}>
-                <div className="flex flex-wrap gap-1">
-                  <Button variant="ghost" onClick={() => open(item, "profile")}>
-                    Profile
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    onClick={() => open(item, "compensation")}
-                  >
-                    Pay details
-                  </Button>
-                  <Button variant="ghost" onClick={() => open(item, "items")}>
-                    Monthly items
-                  </Button>
-                  <Button variant="ghost" onClick={() => open(item, "tax")}>
-                    Tax
-                  </Button>
-                </div>
+                {item.active ? (
+                  status ? <Badge status={readinessLabels[status] ?? status} /> : <span className="text-xs text-muted">{readiness.loading ? "Checking..." : "Unavailable"}</span>
+                ) : <Badge status="Inactive" />}
+              </td>
+              <td className={td}>
+                <Button
+                  variant="secondary"
+                  onClick={() => open(item, setupTab)}
+                >
+                  {setupTab === "compensation" ? "Set up salary" : setupTab === "tax" ? "Open tax profile" : "Open employee"} <ChevronRight size={16} />
+                </Button>
               </td>
             </tr>
-          ))}
+          ); })}
         </Table>
         {!data.data?.employees.length && (
           <Empty>
             {data.loading
               ? "Loading employees…"
-              : "No employees found. Link an employee from Nucleus."}
+              : "No employees found. Sync employees from Nucleus."}
           </Empty>
         )}
         <div className="mt-4 flex justify-end gap-2">
@@ -125,125 +144,75 @@ export function Employees() {
           </Button>
         </div>
       </Card>
-      {modal && (
+      {modal && employee && (
         <Modal
-          title={
-            modal === "directory"
-              ? "Link a Nucleus employee"
-              : modal === "profile"
-                ? "Employee profile"
-                : modal === "compensation"
-                  ? "Pay details"
-                  : modal === "items"
-                    ? "Monthly optional items"
-                    : "Employee tax profile"
-          }
-          onClose={() => setModal(null)}
+          title={employee.full_name}
+          wide
+          stable
+          onClose={() => { setModal(null); setEmployee(undefined); }}
         >
           {employee && (
-            <p className="mb-5 text-sm font-medium text-muted">
-              {employee.full_name} · {employee.employee_code}
-            </p>
+            <>
+              <dl className="mb-5 grid gap-3 sm:grid-cols-3">
+                {[
+                  ["Employee code", employee.employee_code],
+                  ["Department", employee.department],
+                  ["Designation", employee.designation],
+                ].map(([name, value]) => (
+                  <div key={name} className="rounded-lg bg-canvas p-3">
+                    <dt className="text-xs text-muted">{name}</dt>
+                    <dd className="mt-1 font-medium">
+                      {value ?? "Unavailable"}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              <nav
+                aria-label="Employee detail sections"
+                className="mb-6 flex flex-wrap gap-1 border-b border-line pb-2"
+              >
+                {(
+                  [
+                    ["profile", "Profile"],
+                    ["tax", "Tax"],
+                    ["compensation", "Pay details"],
+                    ["items", "Monthly adjustments"],
+                    ["history", "Payslips"],
+                  ] as const
+                ).map(([key, name]) => (
+                  <Button
+                    key={key}
+                    variant={modal === key ? "primary" : "ghost"}
+                    onClick={() => { setSavedMessage(""); setModal(key); }}
+                    aria-current={modal === key ? "page" : undefined}
+                  >
+                    {name}
+                  </Button>
+                ))}
+              </nav>
+            </>
           )}
-          {modal === "directory" && (
-            <DirectoryPicker
-              onSelect={(item) => {
-                setDirectory(item);
-                setModal("profile");
-              }}
-            />
-          )}
-          {modal === "profile" && (employee || directory) && (
-            <ProfileForm
-              employee={employee}
-              directory={directory}
-              onSaved={(item) => {
-                data.refresh();
-                setEmployee(item);
-                setDirectory(undefined);
-                setModal("compensation");
-              }}
-            />
-          )}
-          {modal === "compensation" && employee && (
-            <CompensationForm employee={employee} />
-          )}
-          {modal === "items" && employee && (
-            <MonthlyItems employeeId={employee.employee_id} />
-          )}
-          {modal === "tax" && employee && (
-            <TaxProfileForm employee={employee} />
-          )}
+          <div hidden={modal !== "profile"}>
+            <ProfileSection employee={employee} onSaved={(updated) => {
+              setEmployee({ ...updated, account_number: undefined, pan_number: undefined, uan_number: undefined });
+              saved(`${employee.full_name}: employee profile saved.`);
+            }} />
+          </div>
+          <div hidden={modal !== "tax"}>
+            <TaxProfileForm employee={employee} onSaved={() => saved(`${employee.full_name}: tax profile saved.`)} />
+          </div>
+          <div hidden={modal !== "compensation"}>
+            <CompensationForm employee={employee} onSaved={() => saved(`${employee.full_name}: salary structure saved.`)} />
+          </div>
+          <div hidden={modal !== "items"}>
+            <MonthlyItems employeeId={employee.employee_id} onSaved={() => saved(`${employee.full_name}: monthly adjustments saved.`)} />
+          </div>
+          <div hidden={modal !== "history"}>
+            <EmployeeHistory employee={employee} />
+          </div>
         </Modal>
       )}
     </>
-  );
-}
-function DirectoryPicker({
-  onSelect,
-}: {
-  onSelect: (employee: DirectoryEmployee) => void;
-}) {
-  const [offset, setOffset] = useState(0);
-  const [search, setSearch] = useState("");
-  const data = useQuery(
-    () =>
-      request<{ employees: DirectoryEmployee[]; total: number }>(
-        "employees/directory?" + query({ offset, limit: 50 }),
-      ),
-    [offset],
-  );
-  const items = data.data?.employees.filter((item) =>
-    (item.employee_name + " " + item.employee_code)
-      .toLowerCase()
-      .includes(search.toLowerCase()),
-  );
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2 text-muted">
-        <Search size={16} />
-        <span className="text-sm">Search this directory page</span>
-      </div>
-      <Field
-        label="Employee name or code"
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-      />
-      {data.error && <Notice error>{data.error}</Notice>}
-      {items?.map((item) => (
-        <button
-          key={item.employee_code}
-          onClick={() => onSelect(item)}
-          className="flex w-full items-center justify-between rounded-lg border border-line p-3 text-left hover:border-brand"
-        >
-          <span className="font-medium">{item.employee_name}</span>
-          <span className="text-sm text-muted">{item.employee_code}</span>
-        </button>
-      ))}
-      {!items?.length && (
-        <Empty>
-          {data.loading
-            ? "Loading directory…"
-            : "No matching entries on this page."}
-        </Empty>
-      )}
-      <div className="flex justify-end gap-2">
-        <Button
-          variant="secondary"
-          disabled={!offset}
-          onClick={() => setOffset((n) => n - 50)}
-        >
-          Previous
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={offset + 50 >= (data.data?.total ?? 0)}
-          onClick={() => setOffset((n) => n + 50)}
-        >
-          Next
-        </Button>
-      </div>
-    </div>
   );
 }
 const profileFields = [
@@ -251,71 +220,191 @@ const profileFields = [
   ["designation", "Designation"],
   ["work_location", "Location"],
   ["bank_name", "Bank name"],
-  ["account_last_four", "Account last four digits"],
-  ["pan_last_four", "PAN last four characters"],
-  ["uan_last_four", "UAN last four digits"],
+  ["account_number", "Account number"],
+  ["pan_number", "PAN"],
+  ["uan_number", "UAN"],
 ] as const;
-function ProfileForm({
-  employee,
-  directory,
-  onSaved,
-}: {
-  employee?: Employee;
-  directory?: DirectoryEmployee;
-  onSaved: (value: Employee) => void;
-}) {
-  const [values, setValues] = useState<Record<string, string>>(() =>
-    Object.fromEntries(
-      profileFields.map(([key]) => [
-        key,
-        String(employee?.[key as keyof Employee] ?? ""),
-      ]),
-    ),
-  );
-  const [touched, setTouched] = useState<string[]>([]);
+
+function ProfileSection({employee, onSaved}: {employee: Employee; onSaved: (employee: Employee) => void}) {
+  const [profile, setProfile] = useState<Employee>();
+  const [error, setError] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [changed, setChanged] = useState<string[]>([]);
   const action = useAction();
+  const path = `employees/${employee.employee_id}`;
+  useEffect(() => {
+    let current = true;
+    request<Employee>(path).then((value) => {
+      if (current) setProfile(value);
+    }).catch((error: Error) => {
+      if (current) setError(error.message);
+    });
+    return () => { current = false; };
+  }, [path]);
+  if (error) return <Notice error>{error}</Notice>;
+  if (!profile) return <div className="min-h-48 rounded-lg bg-canvas p-4 text-sm text-muted">Loading employee information...</div>;
   return (
-    <form
-      className="space-y-5"
-      onSubmit={(e) => {
-        e.preventDefault();
-        action.run(async () => {
-          const payload = Object.fromEntries(
-            touched.map((key) => [key, values[key] || null]),
-          );
-          const result = await request<Employee>("employees", "POST", {
-            employee_code: employee?.employee_code ?? directory?.employee_code,
-            ...payload,
-          });
-          onSaved(result);
-        });
-      }}
-    >
-      {directory && (
-        <p className="font-medium">
-          {directory.employee_name} · {directory.employee_code}
-        </p>
-      )}
-      <div className="grid gap-4 sm:grid-cols-2">
-        {profileFields.map(([key, name]) => (
-          <Field
-            key={key}
-            label={name}
-            value={values[key]}
-            maxLength={key.endsWith("four") ? 4 : 100}
-            onChange={(e) => {
-              setValues({ ...values, [key]: e.target.value });
-              setTouched((keys) =>
-                keys.includes(key) ? keys : [...keys, key],
-              );
-            }}
-          />
-        ))}
+    <section className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="font-semibold">Employee information</h3>
+        {!editing && <Button variant="secondary" onClick={() => {
+          setValues(Object.fromEntries(profileFields.map(([key]) => [key, String(profile[key] ?? "")])));
+          setChanged([]);
+          setEditing(true);
+        }}>Edit profile</Button>}
       </div>
-      <Button type="submit" disabled={action.busy}>
-        Save profile
-      </Button>
+      <div className="rounded-lg border border-line p-4">
+        <p className="text-xs text-muted">Work email</p><p className="mt-1 font-medium">{profile.work_email ?? "Not supplied"}</p>
+      </div>
+      {editing ? (
+        <form className="space-y-4" onSubmit={(event) => {
+          event.preventDefault();
+          action.run(async () => {
+            const updated = await request<Employee>(path, "PUT", Object.fromEntries(changed.map((key) => [key, values[key] || null])));
+            setProfile(updated);
+            setEditing(false);
+            onSaved(updated);
+          }, "Employee profile saved");
+        }}>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {profileFields.map(([key, label]) => <Field key={key} label={label} value={values[key]} autoComplete="off"
+              onChange={(e) => {
+                setValues({...values, [key]: e.target.value});
+                setChanged((fields) => fields.includes(key) ? fields : [...fields, key]);
+              }} />)}
+          </div>
+          <div className="flex gap-2">
+            <Button type="submit" disabled={action.busy || !changed.length}>{action.busy ? "Saving..." : "Save profile"}</Button>
+            <Button variant="secondary" disabled={action.busy} onClick={() => setEditing(false)}>Cancel</Button>
+          </div>
+        </form>
+      ) : (
+        <dl className="grid gap-3 sm:grid-cols-2">
+          {profileFields.map(([key, label]) => <div key={key} className="rounded-lg border border-line p-4">
+            <dt className="text-xs text-muted">{label}</dt>
+            <dd className="mt-1 font-medium">{String(profile[key] ?? "Not configured")}</dd>
+          </div>)}
+        </dl>
+      )}
       {action.error && <Notice error>{action.error}</Notice>}
-    </form>
+      {action.message && !editing && <Notice>{action.message}</Notice>}
+    </section>
+  );
+}
+
+function EmployeeHistory({ employee }: { employee: Employee }) {
+  const runs = useQuery(listRuns, [], "runs-all");
+  const [runId, setRunId] = useState("");
+  const selected =
+    runId ||
+    (runs.data?.find((run) => run.pay_period <= month())?.payroll_run_code ??
+      (runs.data?.[0]?.payroll_run_code || ""));
+  const data = useQuery(
+    () =>
+      selected
+        ? employeePayslips(selected, employee.employee_id)
+        : Promise.resolve([]),
+    [selected, employee.employee_id],
+    "employee-payslips",
+  );
+  const [url, setUrl] = useState("");
+  const action = useAction();
+  useEffect(
+    () => () => {
+      if (url) URL.revokeObjectURL(url);
+    },
+    [url],
+  );
+  return (
+    <div className="space-y-4">
+      <Select
+        label="Payroll period"
+        value={selected}
+        onChange={(e) => {
+          setRunId(e.target.value);
+          setUrl("");
+        }}
+      >
+        <option value="">Select period</option>
+        {runs.data?.map((run) => (
+          <option key={run.payroll_run_code} value={run.payroll_run_code}>
+            {run.pay_period}
+          </option>
+        ))}
+      </Select>
+      {runs.error && <Notice error>{runs.error}</Notice>}
+      {data.error && <Notice error>{data.error}</Notice>}
+      {action.error && <Notice error>{action.error}</Notice>}
+      <Table headers={["Version", "Status", "Net pay", "Actions"]}>
+        {data.data?.map((slip) => (
+          <tr key={slip.payslip_code}>
+            <td className={td}>{slip.version}</td>
+            <td className={td}>
+              <Badge status={slip.lifecycle_status} />
+            </td>
+            <td className={td}>{money(slip.net_pay)}</td>
+            <td className={td}>
+              {slip.lifecycle_status === "published" && !slip.can_view_pdf ? (
+                <span className="text-xs text-muted">
+                  Payroll Admin access
+                </span>
+              ) : (
+                <div className="flex gap-1">
+                  <Button
+                    variant="ghost"
+                    disabled={action.busy}
+                    onClick={() =>
+                      action.run(async () =>
+                        setUrl(
+                          await pdf(
+                            "viewAdminPayslip?" +
+                              query({ payslip_code: slip.payslip_code }),
+                          ),
+                        ),
+                      )
+                    }
+                  >
+                    View
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    disabled={action.busy}
+                    onClick={() =>
+                      action.run(async () =>
+                        download(
+                          await pdf(
+                            "downloadAdminPayslip?" +
+                              query({ payslip_code: slip.payslip_code }),
+                          ),
+                          `payslip-${slip.pay_period}-v${slip.version}.pdf`,
+                        ),
+                      )
+                    }
+                  >
+                    Download
+                  </Button>
+                </div>
+              )}
+            </td>
+          </tr>
+        ))}
+      </Table>
+      {!data.data?.length && (
+        <Empty>
+          {data.loading || runs.loading
+            ? "Loading history..."
+            : "No payslips for this employee in the selected period."}
+        </Empty>
+      )}
+      {url && (
+        <>
+          <Button variant="secondary" onClick={() => setUrl("")}>
+            Close preview
+          </Button>
+          <PdfPreview url={url} />
+        </>
+      )}
+    </div>
   );
 }

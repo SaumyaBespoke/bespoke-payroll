@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button, Field, Notice, Select } from "../components/ui";
-import { month, today, request, query, ApiError } from "../lib/api";
+import { month, today, request, query, ApiError, money } from "../lib/api";
 import { useAction, useQuery } from "../lib/hooks";
 import type { Employee, OptionalItem } from "../lib/types";
 export function MonthlyItems({
@@ -20,12 +20,14 @@ export function MonthlyItems({
         `employees/${employeeId}/monthly-inputs/${period}`,
       ),
     [employeeId, period],
+    "monthly-inputs",
   );
   return (
     <div className="space-y-5">
       <Field
         label="Pay period"
         type="month"
+        disabled={Boolean(initialPeriod)}
         value={period}
         onChange={(e) => setPeriod(e.target.value)}
       />
@@ -58,11 +60,26 @@ function ItemEditor({
   onSaved?: () => void;
 }) {
   const [items, setItems] = useState(initial);
+  const [editing, setEditing] = useState(true);
   const action = useAction();
   const update = (index: number, patch: Partial<OptionalItem>) =>
     setItems(
       items.map((item, i) => (i === index ? { ...item, ...patch } : item)),
     );
+  if (!editing) return (
+    <section className="space-y-4">
+      <Notice>Monthly adjustments saved for {period}.</Notice>
+      {items.length ? (
+        <dl className="divide-y divide-line rounded-lg border border-line px-4">
+          {items.map((item, index) => <div key={index} className="flex items-center justify-between gap-3 py-3">
+            <dt>{item.label}</dt>
+            <dd className="font-medium">{item.kind === "deduction" ? "−" : "+"}{money(item.amount)}</dd>
+          </div>)}
+        </dl>
+      ) : <p className="text-sm text-muted">No monthly adjustments.</p>}
+      <Button variant="secondary" onClick={() => setEditing(true)}>Edit monthly adjustments</Button>
+    </section>
+  );
   return (
     <form
       className="space-y-4"
@@ -76,11 +93,11 @@ function ItemEditor({
               items: items.map((item) => ({
                 label: item.label,
                 kind: item.kind,
-                amount: item.kind === "display" ? null : item.amount,
-                value: item.kind === "display" ? item.value : null,
+                amount: item.amount,
               })),
             },
           );
+          setEditing(false);
           onSaved?.();
         }, "Monthly items saved");
       }}
@@ -91,42 +108,31 @@ function ItemEditor({
           className="grid gap-3 rounded-lg border border-line p-4 sm:grid-cols-2"
         >
           <Field
-            label="Label"
+            label="Item name"
             required
             maxLength={100}
             value={item.label}
             onChange={(e) => update(i, { label: e.target.value })}
           />
           <Select
-            label="Type"
+            label="How it affects pay"
             value={item.kind}
             onChange={(e) =>
               update(i, { kind: e.target.value as OptionalItem["kind"] })
             }
           >
-            <option value="earning">Earning</option>
-            <option value="reimbursement">Reimbursement</option>
-            <option value="deduction">Deduction</option>
-            <option value="display">Display only</option>
+            <option value="earning">Add to pay</option>
+            <option value="deduction">Deduct from pay</option>
           </Select>
-          {item.kind === "display" ? (
-            <Field
-              label="Value"
-              required
-              value={item.value ?? ""}
-              onChange={(e) => update(i, { value: e.target.value })}
-            />
-          ) : (
-            <Field
-              label="Amount (INR)"
-              type="number"
-              step="0.01"
-              min="0"
-              required
-              value={item.amount ?? ""}
-              onChange={(e) => update(i, { amount: e.target.value })}
-            />
-          )}
+          <Field
+            label="Amount (INR)"
+            type="number"
+            step="0.01"
+            min="0"
+            required
+            value={item.amount}
+            onChange={(e) => update(i, { amount: e.target.value })}
+          />
           <Button
             className="self-end"
             variant="ghost"
@@ -137,26 +143,35 @@ function ItemEditor({
         </div>
       ))}
       {!items.length && (
-        <p className="text-sm text-muted">
-          No optional items for this pay period.
+        <p className="rounded-lg bg-canvas p-4 text-sm text-muted">
+          No extra items have been added for this month.
         </p>
       )}
-      <Button
-        variant="secondary"
-        disabled={items.length >= 100}
-        onClick={() =>
-          setItems([...items, { label: "", kind: "earning", amount: "" }])
-        }
-      >
-        <Plus size={16} /> Add item
-      </Button>
+      <div className="space-y-2">
+        <p className="text-sm font-semibold">Add an optional item</p>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            disabled={items.length >= 100}
+            onClick={() => setItems([...items, { label: "", kind: "earning", amount: "" }])}
+          >
+            <Plus size={15} /> Add earning
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={items.length >= 100}
+            onClick={() => setItems([...items, { label: "", kind: "deduction", amount: "" }])}
+          >
+            <Plus size={15} /> Add deduction
+          </Button>
+        </div>
+      </div>
       <div className="flex justify-end">
         <Button type="submit" disabled={action.busy}>
-          Save monthly items
+          {action.busy ? "Saving..." : "Save monthly adjustments"}
         </Button>
       </div>
       {action.error && <Notice error>{action.error}</Notice>}
-      {action.message && <Notice>{action.message}</Notice>}
     </form>
   );
 }
@@ -171,38 +186,154 @@ const compensationFields = [
   ["professional_tax", "Professional tax"],
 ] as const;
 type Compensation = Record<string, string | boolean | null>;
-export function CompensationForm({ employee }: { employee: Employee }) {
-  const load = useQuery(async () => {
-    try {
-      return await request<Compensation>(
-        "getActiveCompensation?" +
-          query({ employee_user_id: employee.employee_id, as_of: today() }),
-      );
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) return null;
-      throw e;
-    }
-  }, [employee.employee_id]);
+export function CompensationForm({
+  employee,
+  period,
+  readOnly = false,
+  onSaved,
+}: {
+  employee: Pick<Employee, "employee_id">;
+  period?: string;
+  readOnly?: boolean;
+  onSaved?: () => void;
+}) {
+  const asOf = period
+    ? new Date(Number(period.slice(0, 4)), Number(period.slice(5, 7)), 0)
+        .getDate()
+        .toString()
+        .padStart(2, "0")
+    : "";
+  const lookupDate = period ? period + "-" + asOf : today();
+  const [editing, setEditing] = useState(false);
+  const [savedMessage, setSavedMessage] = useState("");
+  const load = useQuery(
+    async () => {
+      try {
+        const active = await request<Compensation>(
+          "getActiveCompensation?" +
+            query({
+              employee_user_id: employee.employee_id,
+              as_of: lookupDate,
+            }),
+        );
+        return { active, latest: active };
+      } catch (e) {
+        if (!(e instanceof ApiError && e.status === 404)) throw e;
+        if (period) return { active: null, latest: null };
+        const history = await request<{
+          compensation_versions: Compensation[];
+        }>(
+          "getCompensationHistory?" +
+            query({
+              employee_user_id: employee.employee_id,
+              limit: 1,
+              offset: 0,
+            }),
+        );
+        return {
+          active: null,
+          latest: history.compensation_versions[0] ?? null,
+        };
+      }
+    },
+    [employee.employee_id, lookupDate],
+    "compensation",
+  );
   if (load.error) return <Notice error>{load.error}</Notice>;
   if (load.loading)
-    return <p className="text-sm text-muted">Loading compensation…</p>;
+    return <p className="text-sm text-muted">Loading compensation...</p>;
+  const saved = load.data?.active ?? load.data?.latest ?? null;
+  if (!editing || readOnly)
+    return (
+      <div className="space-y-4">
+        {savedMessage && <Notice>{savedMessage}</Notice>}
+        {saved ? (
+          <>
+            <div className="flex flex-wrap justify-between text-sm">
+              <span className="font-medium">
+                {load.data?.active
+                  ? "Current salary structure"
+                  : "Saved salary version (not effective today)"}
+              </span>
+              <span className="text-muted">
+                Effective from {String(saved.effective_from)}
+              </span>
+            </div>
+            <dl className="grid gap-3 sm:grid-cols-2">
+              {compensationFields.map(([key, name]) => (
+                <div
+                  key={key}
+                  className="rounded-lg border border-line bg-surface p-3"
+                >
+                  <dt className="text-xs text-muted">{name}</dt>
+                  <dd className="mt-1 font-semibold">
+                    {saved[key] == null
+                      ? "Not configured"
+                      : money(String(saved[key]))}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </>
+        ) : (
+          <div className="rounded-lg border border-line bg-canvas p-5">
+            <p className="font-medium">
+              Salary structure has not been configured
+            </p>
+            <p className="mt-2 text-sm text-muted">
+              Enter the approved compensation once. It will be saved and reused
+              until a later revision.
+            </p>
+          </div>
+        )}
+        {!readOnly && (
+          <Button variant="secondary" onClick={() => { setSavedMessage(""); setEditing(true); }}>
+            {saved ? "Edit salary structure" : "Set up salary structure"}
+          </Button>
+        )}
+      </div>
+    );
   return (
-    <CompensationEditor employee={employee} existing={load.data ?? null} />
+    <CompensationEditor
+      employee={employee}
+      existing={saved}
+      effectiveDate={
+        period
+          ? period + "-01"
+          : saved
+            ? String(saved.effective_from)
+            : month() + "-01"
+      }
+      onSaved={() => {
+        setEditing(false);
+        load.refresh();
+        setSavedMessage("Salary structure saved successfully.");
+        onSaved?.();
+      }}
+      onCancel={() => setEditing(false)}
+    />
   );
 }
+
 function CompensationEditor({
   employee,
   existing,
+  effectiveDate,
+  onSaved,
+  onCancel,
 }: {
-  employee: Employee;
+  employee: Pick<Employee, "employee_id">;
   existing: Compensation | null;
+  effectiveDate: string;
+  onSaved: () => void;
+  onCancel?: () => void;
 }) {
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(
-      compensationFields.map(([key]) => [key, String(existing?.[key] ?? "0")]),
+      compensationFields.map(([key]) => [key, String(existing?.[key] ?? "")]),
     ),
   );
-  const [effective, setEffective] = useState(today());
+  const [effective, setEffective] = useState(effectiveDate);
   const [pf, setPf] = useState(Boolean(existing?.pf_applicable));
   const [reason, setReason] = useState("");
   const [state, setState] = useState(
@@ -214,26 +345,27 @@ function CompensationEditor({
       className="space-y-5"
       onSubmit={(e) => {
         e.preventDefault();
-        action.run(
-          () =>
-            request("createCompensationVersion", "POST", {
-              employee_user_id: employee.employee_id,
-              effective_from: effective,
-              currency_code: "INR",
-              ...values,
-              pf_applicable: pf,
-              employee_pf: pf ? values.employee_pf : "0",
-              employer_pf: pf ? values.employer_pf : "0",
-              professional_tax_state: state || null,
-              salary_revision_reason: reason || null,
-            }),
-          "Compensation saved",
-        );
+        action.run(async () => {
+          await request("createCompensationVersion", "POST", {
+            employee_user_id: employee.employee_id,
+            effective_from: effective,
+            currency_code: "INR",
+            ...Object.fromEntries(
+              Object.entries(values).map(([key, value]) => [key, value || "0"]),
+            ),
+            pf_applicable: pf,
+            employee_pf: pf ? values.employee_pf || "0" : "0",
+            employer_pf: pf ? values.employer_pf || "0" : "0",
+            professional_tax_state: state || null,
+            salary_revision_reason: existing ? reason.trim() || null : null,
+          });
+          onSaved();
+        }, "Compensation saved");
       }}
     >
       <p className="text-sm text-muted">
         {existing
-          ? "Current salary loaded. Choose the effective date for the new version."
+          ? "Edit the saved salary structure. Before any payslip uses this version, you can save changes with the same effective date. For later revisions select a new month."
           : "Set the employee's initial salary structure."}
       </p>
       <Field
@@ -260,7 +392,12 @@ function CompensationEditor({
             type="number"
             min={key === "annual_ctc" ? "0.01" : "0"}
             step="0.01"
-            required
+            required={key === "annual_ctc" || key === "basic_salary"}
+            placeholder={
+              key === "annual_ctc" || key === "basic_salary"
+                ? "Enter approved amount"
+                : "0 if not applicable"
+            }
             disabled={!pf && (key === "employee_pf" || key === "employer_pf")}
             value={values[key]}
             onChange={(e) => setValues({ ...values, [key]: e.target.value })}
@@ -272,79 +409,126 @@ function CompensationEditor({
         value={state}
         onChange={(e) => setState(e.target.value)}
       />
-      <Field
-        label="Revision reason"
-        value={reason}
-        onChange={(e) => setReason(e.target.value)}
-      />
-      <Button type="submit" disabled={action.busy}>
-        Save compensation
-      </Button>
+      {existing && (
+        <Field
+          label="Revision reason (optional)"
+          maxLength={500}
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+        />
+      )}
+      <div className="flex flex-wrap gap-2">
+        {onCancel && (
+          <Button variant="secondary" onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
+        <Button type="submit" disabled={action.busy}>
+          {action.busy ? "Saving..." : "Save compensation"}
+        </Button>
+      </div>
       {action.error && <Notice error>{action.error}</Notice>}
       {action.message && <Notice>{action.message}</Notice>}
     </form>
   );
 }
-export function TaxProfileForm({ employee }: { employee: Employee }) {
-  const action = useAction();
+type TaxProfile = {
+  tax_regime: "new" | "old";
+  tax_applicable: boolean;
+  exemption_reason: string | null;
+  employment_start_date: string | null;
+  employment_end_date: string | null;
+};
+
+export function TaxProfileForm({ employee, initialYear, onSaved }: { employee: Employee; initialYear?: string; onSaved?: () => void }) {
   const current = new Date();
   const year = current.getFullYear() - (current.getMonth() < 3 ? 1 : 0);
-  const [taxYear, setTaxYear] = useState(
-    `${year}-${String(year + 1).slice(-2)}`,
+  const [taxYear, setTaxYear] = useState(initialYear ?? `${year}-${String(year + 1).slice(-2)}`);
+  const validYear = /^\d{4}-\d{2}$/.test(taxYear);
+  const data = useQuery(
+    () => validYear ? request<{profile: TaxProfile | null}>(
+      "getEmployeeTaxProfile?" + query({employee_id: employee.employee_id, tax_year: taxYear}),
+    ) : Promise.resolve({profile: null}),
+    [employee.employee_id, taxYear],
+    "employee-tax-profile",
   );
-  const [regime, setRegime] = useState("new");
-  const [start, setStart] = useState("");
-  const [end, setEnd] = useState("");
   return (
-    <form
-      className="space-y-4"
-      onSubmit={(e) => {
-        e.preventDefault();
-        action.run(
-          () =>
-            request("saveEmployeeTaxProfile", "POST", {
-              employee_user_id: employee.employee_id,
-              tax_year: taxYear,
-              tax_regime: regime,
-              employment_start_date: start || null,
-              employment_end_date: end || null,
-            }),
-          "Tax profile saved",
-        );
-      }}
-    >
-      <Field
-        label="Financial year"
-        required
-        pattern="\d{4}-\d{2}"
-        value={taxYear}
-        onChange={(e) => setTaxYear(e.target.value)}
-      />
-      <Select
-        label="Tax regime"
-        value={regime}
-        onChange={(e) => setRegime(e.target.value)}
-      >
-        <option value="new">New</option>
-        <option value="old">Old</option>
-      </Select>
-      <Field
-        label="Employment start"
-        type="date"
-        value={start}
-        onChange={(e) => setStart(e.target.value)}
-      />
-      <Field
-        label="Employment end (optional)"
-        type="date"
-        value={end}
-        onChange={(e) => setEnd(e.target.value)}
-      />
-      <Button type="submit" disabled={action.busy}>
-        Save tax profile
-      </Button>
-      {action.error && <Notice error>{action.error}</Notice>}
+    <section className="space-y-4">
+      <p className="text-sm text-muted">This tax profile is shared between Employees and Annual Tax for the selected financial year.</p>
+      <Field label="Financial year" required pattern="[0-9]{4}-[0-9]{2}" value={taxYear} readOnly={Boolean(initialYear)}
+        onChange={(e) => setTaxYear(e.target.value)} />
+      {data.error && <Notice error>{data.error}</Notice>}
+      {validYear && data.loading && <p className="text-sm text-muted">Loading tax profile...</p>}
+      {validYear && data.data && <TaxProfileEditor key={taxYear} employee={employee} taxYear={taxYear}
+        initial={data.data.profile} onSaved={() => { data.refresh(); onSaved?.(); }} />}
+    </section>
+  );
+}
+
+function TaxProfileEditor({employee, taxYear, initial, onSaved}: {
+  employee: Employee; taxYear: string; initial: TaxProfile | null; onSaved: () => void;
+}) {
+  const action = useAction();
+  const [editing, setEditing] = useState(!initial);
+  const [regime, setRegime] = useState(initial?.tax_regime ?? "new");
+  const [applicable, setApplicable] = useState(initial?.tax_applicable ?? true);
+  const [reason, setReason] = useState(initial?.exemption_reason ?? "");
+  const [start, setStart] = useState(initial?.employment_start_date ?? "");
+  const [end, setEnd] = useState(initial?.employment_end_date ?? "");
+  if (!editing) return (
+    <section className="space-y-4">
       {action.message && <Notice>{action.message}</Notice>}
+      <dl className="grid gap-3 sm:grid-cols-2">
+        {[
+          ["Income tax applicable", applicable ? "Yes" : "No"],
+          ...(applicable ? [["Tax regime", regime === "new" ? "New" : "Old"]] : [["Exemption reason", reason || "Not specified"]]),
+          ["Joining date", start || "Not configured"],
+          ["Last working date", end || "Not configured"],
+        ].map(([label, value]) => <div key={label} className="rounded-lg border border-line p-4">
+          <dt className="text-xs text-muted">{label}</dt>
+          <dd className="mt-1 font-medium">{value}</dd>
+        </div>)}
+      </dl>
+      <Button variant="secondary" onClick={() => setEditing(true)}>Edit tax profile</Button>
+    </section>
+  );
+  return (
+    <form className="space-y-4" onSubmit={(e) => {
+      e.preventDefault();
+      action.run(async () => {
+        await request("saveEmployeeTaxProfile", "POST", {
+          employee_user_id: employee.employee_id, tax_year: taxYear,
+          tax_regime: regime, tax_applicable: applicable,
+          exemption_reason: applicable ? null : reason.trim() || null,
+          employment_start_date: start || null, employment_end_date: end || null,
+        });
+        setEditing(false);
+        onSaved();
+      }, applicable ? "Tax profile saved" : "Tax exemption saved");
+    }}>
+      <label className="flex items-start gap-3 rounded-lg border border-line p-4">
+        <input type="checkbox" className="mt-0.5 size-5 accent-brand" checked={applicable}
+          onChange={(e) => setApplicable(e.target.checked)} />
+        <span>
+          <span className="block font-medium">Income tax applicable</span>
+          <span className="mt-1 block text-sm text-muted">Keep enabled for taxable salary, including employees whose calculated TDS is zero.</span>
+        </span>
+      </label>
+      {applicable ? (
+        <Select label="Tax regime" value={regime} onChange={(e) => setRegime(e.target.value as "new" | "old")}>
+          <option value="new">New</option><option value="old">Old</option>
+        </Select>
+      ) : (
+        <>
+          <Notice>Tax exemption applies to this financial year. Monthly income-tax TDS will be zero.</Notice>
+          <Field label="Exemption reason (optional)" maxLength={500} value={reason}
+            onChange={(e) => setReason(e.target.value)} />
+        </>
+      )}
+      <Field label="Joining date" type="date" value={start} onChange={(e) => setStart(e.target.value)} />
+      <Field label="Last working date (optional)" type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
+      <Button type="submit" disabled={action.busy}>{action.busy ? "Saving..." : "Save tax profile"}</Button>
+      {action.error && <Notice error>{action.error}</Notice>}
     </form>
   );
 }

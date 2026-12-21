@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 
 from models.compensationDetails import nc_CompensationDetails
 from models.payroll.payslip_lines import nc_payslip_line
@@ -75,6 +75,8 @@ def create_salary_only_tax_draft(
         employment_start_date=employment_start_date,
         employment_end_date=employment_end_date,
     )
+    if not profile.tax_applicable:
+        return None
     policy = active_tax_policy(db, tax_year, profile.tax_regime)
     if policy is None:
         return None
@@ -105,6 +107,13 @@ def create_salary_only_tax_draft(
         ).all()),
         Decimal("0"),
     ) if payslip_codes else Decimal("0")
+    latest = db.query(nc_annual_tax_computation).filter(
+        nc_annual_tax_computation.employee_user_id == employee.user_id,
+        nc_annual_tax_computation.tax_year == tax_year,
+    ).order_by(nc_annual_tax_computation.version.desc()).first()
+    if trigger != "manual":
+        prior_period = (latest.calculation_snapshot or {}).get("as_of_period") if latest else None
+        as_of_period = max(as_of_period, prior_period or as_of_period, *actuals.keys())
     projection = calculate_annual_tax_projection(
         tax_year=tax_year,
         as_of_period=as_of_period,
@@ -119,14 +128,11 @@ def create_salary_only_tax_draft(
         employment_start_date=profile.employment_start_date,
         employment_end_date=profile.employment_end_date,
     )
-    version = (db.query(func.coalesce(func.max(nc_annual_tax_computation.version), 0)).filter(
-        nc_annual_tax_computation.employee_user_id == employee.user_id,
-        nc_annual_tax_computation.tax_year == tax_year,
-    ).scalar() or 0) + 1
     snapshot = {
         "as_of_period": as_of_period,
         "salary_only": True,
         "tax_regime": profile.tax_regime,
+        "tax_applicability_revision": profile.tax_applicability_revision,
         "employment_start_date": profile.employment_start_date.isoformat() if profile.employment_start_date else None,
         "employment_end_date": profile.employment_end_date.isoformat() if profile.employment_end_date else None,
         "monthly_earnings": {period: str(amount) for period, amount in projection.monthly_earnings.items()},
@@ -142,12 +148,22 @@ def create_salary_only_tax_draft(
             "final_annual_tax": str(projection.projected_annual_tax),
         },
     }
+    if (latest and latest.tax_policy_code == policy.tax_policy_code
+            and latest.tax_profile_code == profile.tax_profile_code
+            and latest.calculation_snapshot == snapshot
+            and latest.projected_annual_income == projection.projected_annual_income
+            and latest.taxable_income == projection.taxable_income
+            and latest.projected_annual_tax == projection.projected_annual_tax
+            and latest.tds_deducted_ytd == projection.tds_deducted_ytd
+            and latest.remaining_tds == projection.remaining_tds
+            and latest.recommended_monthly_tds == projection.recommended_monthly_tds):
+        return latest
     computation = nc_annual_tax_computation(
         employee_user_id=employee.user_id,
         tax_profile_code=profile.tax_profile_code,
         tax_policy_code=policy.tax_policy_code,
         tax_year=tax_year,
-        version=version,
+        version=latest.version + 1 if latest else 1,
         projected_annual_income=projection.projected_annual_income,
         taxable_income=projection.taxable_income,
         projected_annual_tax=projection.projected_annual_tax,
@@ -165,7 +181,7 @@ def create_salary_only_tax_draft(
         actor_user_id=actor_user_id,
         action="annual_tax_recalculated_automatically" if trigger != "manual" else "annual_tax_calculated",
         employee_user_id=employee.user_id,
-        details={"tax_year": tax_year, "version": version, "trigger": trigger},
+        details={"tax_year": tax_year, "version": computation.version, "trigger": trigger},
     )
     return computation
 
@@ -194,7 +210,7 @@ def create_policy_activation_drafts(db, *, policy, actor_user_id) -> tuple[int, 
         ).first()
         # An employee without a choice defaults to New Regime. An Old Regime
         # policy therefore creates drafts only for employees who selected it.
-        if existing_profile and existing_profile.tax_regime != policy.tax_regime:
+        if existing_profile and (not existing_profile.tax_applicable or existing_profile.tax_regime != policy.tax_regime):
             continue
         if existing_profile is None and policy.tax_regime != "new":
             continue

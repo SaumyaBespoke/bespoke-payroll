@@ -22,6 +22,7 @@ from schemas.payroll.payslips import (
     ReplaceRejectedPayslipResponse,
 )
 from models.employeeDetails import nc_EmployeeDetails
+from services.payroll.storage.coordination import protect_document_write
 from services.payroll.payslip_documents import (
     attach_generated_payslip_pdf,
     delete_stored_payslip_document,
@@ -324,6 +325,7 @@ def _create_replacement_draft(
     )
     generated_document = None
     try:
+        protect_document_write(db)
         db.add(replacement)
         db.flush()
         employee_code = _employee_code_for_payslip(db, source)

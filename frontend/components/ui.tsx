@@ -1,6 +1,6 @@
 import { X, ChevronLeft, ChevronRight } from "lucide-react";
 import {
-  useEffect,
+  useLayoutEffect,
   useRef,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
@@ -25,7 +25,7 @@ export function Button({
     <button
       type="button"
       className={
-        "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 " +
+        "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 " +
         palette[variant] +
         " " +
         className
@@ -43,7 +43,7 @@ export function Field({
       {caption}
       <input
         {...props}
-        className="w-full min-w-0 rounded-lg border border-line bg-surface px-3 py-2.5 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand-soft"
+        className="w-full min-w-0 rounded-lg border border-line bg-surface px-3 py-2.5 text-sm outline-none placeholder:text-muted/70 focus:border-brand focus:ring-2 focus:ring-brand-soft"
       />
     </label>
   );
@@ -75,7 +75,8 @@ export function Card({
   return (
     <section
       className={
-        "rounded-xl border border-line bg-surface p-5 sm:p-6 " + className
+        "rounded-xl border border-line bg-surface p-5 shadow-sm sm:p-6 " +
+        className
       }
     >
       {children}
@@ -85,7 +86,12 @@ export function Card({
 export function Badge({ status }: { status: string }) {
   const color =
     status === "published" ||
+    status === "Statement generated" ||
+    status === "Ready to generate" ||
+    status === "Approved" ||
+    status === "Published" ||
     status === "sent" ||
+    status === "sent to Nucleus" ||
     status === "reviewed" ||
     status === "enabled"
       ? "bg-success-soft text-success"
@@ -117,9 +123,9 @@ export function Heading({
   actions?: ReactNode;
 }) {
   return (
-    <header className="mb-7 flex flex-wrap items-center justify-between gap-4">
+    <header className="mb-7 flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">
+        <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
           {title}
         </h1>
         <p className="mt-2 text-sm text-muted">{description}</p>
@@ -150,9 +156,8 @@ export function Notice({
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="py-12 text-center text-sm text-muted">{children}</div>;
 }
-export const th =
-  "px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-muted";
-export const td = "px-4 py-4 text-sm";
+export const th = "px-4 py-3 text-left text-xs font-semibold text-muted";
+export const td = "px-4 py-3.5 text-sm align-middle";
 export function Table({
   headers,
   children,
@@ -163,7 +168,7 @@ export function Table({
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-left">
-        <thead className="border-y border-line bg-canvas">
+        <thead className="border-y border-line bg-canvas/80">
           <tr>
             {headers.map((h, i) => (
               <th className={th} key={i}>
@@ -172,7 +177,9 @@ export function Table({
             ))}
           </tr>
         </thead>
-        <tbody className="divide-y divide-line">{children}</tbody>
+        <tbody className="divide-y divide-line [&>tr]:hover:bg-canvas/60">
+          {children}
+        </tbody>
       </table>
     </div>
   );
@@ -220,16 +227,20 @@ export function Modal({
   children,
   onClose,
   wide = false,
+  workspace = false,
+  stable = false,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  workspace?: boolean;
+  stable?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current;
-    dialog?.showModal();
+    if (dialog && !dialog.open) dialog.showModal();
     return () => dialog?.close();
   }, []);
   return (
@@ -241,7 +252,8 @@ export function Modal({
       }}
       className={
         "fixed inset-0 m-auto max-h-[90vh] w-[calc(100%_-_2rem)] rounded-xl border border-line bg-surface p-0 text-ink shadow-xl backdrop:bg-ink/40 " +
-        (wide ? "max-w-5xl" : "max-w-2xl")
+        (workspace ? "max-w-7xl" : wide ? "max-w-5xl" : "max-w-2xl") +
+          (stable ? " h-[85vh] overflow-hidden open:flex open:flex-col" : "")
       }
     >
       <div className="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-surface px-6 py-4">
@@ -250,7 +262,7 @@ export function Modal({
           <X size={20} />
         </Button>
       </div>
-      <div className="p-6">{children}</div>
+      <div className={stable ? "min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] p-6" : "p-6"}>{children}</div>
     </dialog>
   );
 }

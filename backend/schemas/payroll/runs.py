@@ -66,6 +66,7 @@ class PublishPayrollRunRequest(BaseModel):
     """Input accepted when Payroll Admin batch-publishes a reviewed payroll month."""
 
     payroll_run_code: UUID4
+    payslip_codes: Optional[List[UUID4]] = Field(default=None, min_length=1, max_length=1000)
 
 
 class PublishPayrollRunResponse(BaseModel):
@@ -134,6 +135,12 @@ class PayrollAuditEventItem(BaseModel):
     payroll_run_code: Optional[str] = None
     payslip_code: Optional[str] = None
     employee_user_id: Optional[str] = None
+    actor_user_id: str
+    actor_name: Optional[str] = None
+    employee_name: Optional[str] = None
+    employee_code: Optional[str] = None
+    pay_period: Optional[str] = None
+    payslip_version: Optional[int] = None
     details: dict
     created_at: datetime
 
@@ -145,3 +152,4 @@ class PayrollAuditEventListResponse(BaseModel):
     offset: int
     limit: int
     audit_events: List[PayrollAuditEventItem]
+    available_actions: List[str] = Field(default_factory=list)

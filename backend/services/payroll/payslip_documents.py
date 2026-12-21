@@ -169,6 +169,9 @@ def attach_generated_payslip_pdf(
             employee_code=str(employee_code),
             pay_period=pay_period,
             version=payslip.version,
+            # A rolled-back draft gets a different ID on retry, so a leftover
+            # cloud object never blocks the next version-1 generation attempt.
+            payslip_code=str(payslip.payslip_code),
         )
         delete_generated_payslip(local_path)
         local_cleaned = True
@@ -198,7 +201,7 @@ def attach_generated_payslip_pdf(
 
 def _best_effort_delete_uploaded(stored: StoredPayslipDocument, *, store=None) -> None:
     try:
-        delete_stored_payslip_document(stored, store=store)
+                delete_stored_payslip_document(stored, store=store)
     except Exception:
         logger.warning(
             "payslip cloud orphan cleanup failed provider=%s",
@@ -242,6 +245,10 @@ def _assign_drive_locator(payslip, file_id: str | None) -> None:
 def delete_stored_payslip_document(stored: StoredPayslipDocument | None, *, store=None) -> None:
     """Best-effort cleanup after a failed database commit."""
     if stored is None:
+        return
+    if store is None:
+        from services.payroll.storage.reconciliation import cleanup_failed_document
+        cleanup_failed_document(stored)
         return
     if stored.provider == PROVIDER_LOCAL:
         delete_generated_payslip(stored.local_path)

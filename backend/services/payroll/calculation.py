@@ -29,6 +29,7 @@ from services.payroll.payslip_documents import (
     delete_stored_payslip_document,
 )
 from services.payroll.storage.types import PayslipDocumentStorageError
+from services.payroll.storage.coordination import protect_document_write
 from services.payroll.tax_calculation import tax_year_for_period, tax_year_months
 
 
@@ -41,37 +42,39 @@ class PayrollCalculationResult:
     skipped_employees: list[dict[str, str]]
 
 
-def _published_tax_tds_by_employee(db, *, employee_ids, pay_period: str) -> tuple[dict, set]:
+def _published_tax_tds_by_employee(db, *, employee_profiles, pay_period: str) -> tuple[dict, set, set]:
     """Resolve approved monthly TDS when an annual tax policy is active.
 
     An active policy opts the financial year into the annual-tax workflow.
     Payroll cannot silently revert to a manually entered compensation TDS for
     an employee who has no published computation in that situation.
     """
+    employee_ids = list(employee_profiles)
+    if not employee_ids:
+        return {}, set(), set()
     tax_year = tax_year_for_period(pay_period)
-    active_policies = db.query(nc_tax_policy_version.tax_policy_code).filter(
+    active_policies = db.query(nc_tax_policy_version.tax_policy_code, nc_tax_policy_version.tax_regime).filter(
         nc_tax_policy_version.country_code == "IN",
         nc_tax_policy_version.jurisdiction_code == "national",
         nc_tax_policy_version.tax_year == tax_year,
         nc_tax_policy_version.lifecycle_status == "active",
     ).all()
     if not active_policies:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "An active annual tax policy is required before payroll can be calculated. "
-                "Create and activate the policy for this financial year first."
-            ),
-        )
-    active_policy_codes = {policy_code for (policy_code,) in active_policies}
+        return {}, set(employee_ids), set()
+    active_policy_codes = dict(active_policies)
     computations = db.query(nc_annual_tax_computation).filter(
         nc_annual_tax_computation.employee_user_id.in_(employee_ids),
         nc_annual_tax_computation.tax_year == tax_year,
         nc_annual_tax_computation.lifecycle_status == "published",
-        nc_annual_tax_computation.tax_policy_code.in_(active_policy_codes),
+        nc_annual_tax_computation.tax_policy_code.in_(list(active_policy_codes)),
     ).order_by(nc_annual_tax_computation.version.desc()).all()
     selected = {}
     for computation in computations:
+        profile = employee_profiles[computation.employee_user_id]
+        if active_policy_codes[computation.tax_policy_code] != profile.tax_regime:
+            continue
+        if (computation.calculation_snapshot or {}).get("tax_applicability_revision", 0) != profile.tax_applicability_revision:
+            continue
         start_period = (computation.calculation_snapshot or {}).get("tds_application_start_period")
         if start_period and start_period <= pay_period:
             selected.setdefault(computation.employee_user_id, computation)
@@ -122,7 +125,7 @@ def _published_tax_tds_by_employee(db, *, employee_ids, pay_period: str) -> tupl
         calculated[employee_id] = (exact_remaining / len(remaining_months)).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
-    return calculated, missing
+    return calculated, missing, set(active_policy_codes.values())
 
 
 def eligible_payroll_employee_query(db):
@@ -195,7 +198,84 @@ def _build_snapshot(
     }
 
 
-def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, calculation_request, replacement=None) -> PayrollCalculationResult:
+def resolve_payroll_readiness(db, *, employees, pay_period: str, replacement=None):
+    """Resolve the exact profile, salary, tax and duplicate checks used for drafts."""
+    period_start, period_end = pay_period_dates(pay_period)
+    skipped_employees = []
+    existing_employee_ids = {
+        employee_id
+        for (employee_id,) in db.query(nc_payslip.job_code).filter(
+            nc_payslip.job_code.in_([employee.user_id for employee in employees]),
+            nc_payslip.pay_period == pay_period,
+        ).all()
+    } if employees else set()
+    candidates = []
+    for employee in employees:
+        if employee.user_id in existing_employee_ids and (replacement is None or employee.user_id != replacement.job_code):
+            skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "already_generated", "reason": "A payslip already exists for this pay period"})
+        else:
+            candidates.append(employee)
+
+    if not candidates:
+        return [], skipped_employees, {}, {}
+
+    candidate_ids = [employee.user_id for employee in candidates]
+    tax_year = tax_year_for_period(pay_period)
+    tax_profiles = {
+        profile.employee_user_id: profile
+        for profile in db.query(nc_employee_tax_profile).filter(
+            nc_employee_tax_profile.employee_user_id.in_(candidate_ids),
+            nc_employee_tax_profile.tax_year == tax_year,
+            nc_employee_tax_profile.lifecycle_status == "approved",
+        ).all()
+    }
+
+    job_codes = [employee.job_code for employee in candidates]
+    compensation_candidates: dict = {}
+    for compensation in db.query(nc_CompensationDetails).filter(
+        nc_CompensationDetails.job_code.in_(job_codes),
+        nc_CompensationDetails.deleted.is_(False),
+        nc_CompensationDetails.effective_from <= period_end,
+        or_(nc_CompensationDetails.effective_to.is_(None), nc_CompensationDetails.effective_to >= period_start),
+    ).order_by(nc_CompensationDetails.effective_from.desc()).all():
+        compensation_candidates.setdefault(compensation.job_code, compensation)
+
+    tax_tds_by_employee, employees_without_published_tax, active_tax_regimes = _published_tax_tds_by_employee(
+        db, employee_profiles={employee_id: profile for employee_id, profile in tax_profiles.items() if profile.tax_applicable}, pay_period=pay_period
+    )
+    ready_employees = []
+    for employee in candidates:
+        profile = tax_profiles.get(employee.user_id)
+        if not profile:
+            skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "tax_profile_required", "reason": "An approved employment and tax profile is required"})
+            continue
+        compensation = compensation_candidates.get(employee.job_code)
+        if not compensation:
+            skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "salary_required", "reason": "No effective salary structure exists for this pay period"})
+            continue
+        paid_days = payable_days_for_period(
+            pay_period,
+            employment_start_date=profile.employment_start_date,
+            employment_end_date=profile.employment_end_date,
+        )
+        if paid_days == 0:
+            skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "outside_employment", "reason": "Employee is not employed during this pay period"})
+            continue
+        if compensation.effective_from > period_start and profile.employment_start_date != compensation.effective_from:
+            skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "employment_date_mismatch", "reason": "Initial salary effective date does not match employment start date"})
+            continue
+        if employee.user_id in employees_without_published_tax:
+            if profile.tax_regime not in active_tax_regimes:
+                skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "tax_policy_required", "reason": f"Activate the {profile.tax_regime.title()} Regime policy in Annual Tax"})
+            else:
+                skipped_employees.append({"employee_user_id": str(employee.user_id), "status": "tax_statement_required", "reason": "Generate the employee's annual tax statement for this payroll period"})
+            continue
+        ready_employees.append((employee, compensation, paid_days))
+
+    return ready_employees, skipped_employees, tax_profiles, tax_tds_by_employee
+
+
+def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, calculation_request, replacement=None, correction_reason=None) -> PayrollCalculationResult:
     """Create new draft payslips without mutating existing monthly records.
 
     Payroll setup often happens gradually.  A repeated calculation therefore
@@ -222,78 +302,17 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
     else:
         employees = eligible_employees
 
-    existing_employee_ids = {
-        employee_id
-        for (employee_id,) in db.query(nc_payslip.job_code).filter(
-            nc_payslip.job_code.in_([employee.user_id for employee in employees]),
-            nc_payslip.pay_period == payroll_run.pay_period,
-        ).all()
-    } if employees else set()
-    candidates = []
-    for employee in employees:
-        if employee.user_id in existing_employee_ids and (replacement is None or employee.user_id != replacement.job_code):
-            skipped_employees.append({"employee_user_id": str(employee.user_id), "reason": "A payslip already exists for this pay period"})
-        else:
-            candidates.append(employee)
-
-    if not candidates:
-        return PayrollCalculationResult(generated_payslip_count=0, skipped_employees=skipped_employees)
-
-    candidate_ids = [employee.user_id for employee in candidates]
-    tax_year = tax_year_for_period(payroll_run.pay_period)
-    tax_profiles = {
-        profile.employee_user_id: profile
-        for profile in db.query(nc_employee_tax_profile).filter(
-            nc_employee_tax_profile.employee_user_id.in_(candidate_ids),
-            nc_employee_tax_profile.tax_year == tax_year,
-            nc_employee_tax_profile.lifecycle_status == "approved",
-        ).all()
-    }
-
-    job_codes = [employee.job_code for employee in candidates]
-    compensation_candidates: dict = {}
-    for compensation in db.query(nc_CompensationDetails).filter(
-        nc_CompensationDetails.job_code.in_(job_codes),
-        nc_CompensationDetails.deleted.is_(False),
-        nc_CompensationDetails.effective_from <= period_end,
-        or_(nc_CompensationDetails.effective_to.is_(None), nc_CompensationDetails.effective_to >= period_start),
-    ).order_by(nc_CompensationDetails.effective_from.desc()).all():
-        compensation_candidates.setdefault(compensation.job_code, compensation)
-
-    tax_tds_by_employee, employees_without_published_tax = _published_tax_tds_by_employee(
-        db, employee_ids=candidate_ids, pay_period=payroll_run.pay_period
+    ready_employees, not_ready, tax_profiles, tax_tds_by_employee = resolve_payroll_readiness(
+        db, employees=employees, pay_period=payroll_run.pay_period, replacement=replacement,
     )
-    ready_employees = []
-    for employee in candidates:
-        profile = tax_profiles.get(employee.user_id)
-        if not profile:
-            skipped_employees.append({"employee_user_id": str(employee.user_id), "reason": "An approved employment and tax profile is required"})
-            continue
-        if employee.user_id in employees_without_published_tax:
-            skipped_employees.append({"employee_user_id": str(employee.user_id), "reason": "A published annual tax computation is required"})
-            continue
-        compensation = compensation_candidates.get(employee.job_code)
-        if not compensation:
-            skipped_employees.append({"employee_user_id": str(employee.user_id), "reason": "No effective salary structure exists for this pay period"})
-            continue
-        paid_days = payable_days_for_period(
-            payroll_run.pay_period,
-            employment_start_date=profile.employment_start_date,
-            employment_end_date=profile.employment_end_date,
-        )
-        if paid_days == 0:
-            skipped_employees.append({"employee_user_id": str(employee.user_id), "reason": "Employee is not employed during this pay period"})
-            continue
-        if compensation.effective_from > period_start and profile.employment_start_date != compensation.effective_from:
-            skipped_employees.append({"employee_user_id": str(employee.user_id), "reason": "Initial salary effective date does not match employment start date"})
-            continue
-        ready_employees.append((employee, compensation, paid_days))
+    skipped_employees.extend(not_ready)
 
     if not ready_employees:
         return PayrollCalculationResult(generated_payslip_count=0, skipped_employees=skipped_employees)
 
     generated_documents = []
     try:
+        protect_document_write(db)
         for employee, compensation, paid_days in ready_employees:
             earnings, deductions, gross_earnings, total_deductions, net_pay = calculate_basic_salary(
                 basic_salary=compensation.basic_salary,
@@ -303,8 +322,8 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
                 pf_applicable=compensation.pf_applicable,
                 pf=compensation.pf,
                 professional_tax=compensation.professional_tax,
-                tds=tax_tds_by_employee[employee.user_id],
-                tds_source="annual_tax_computation",
+                tds=tax_tds_by_employee.get(employee.user_id, Decimal("0")),
+                tds_source="annual_tax_computation" if tax_profiles[employee.user_id].tax_applicable else "tax_exemption",
                 earnings_proration=earnings_proration_factor(paid_days),
             )
             monthly_input = db.get(PayrollMonthlyInput, (employee.user_id, payroll_run.pay_period))
@@ -340,7 +359,7 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
                 lifecycle_status="draft",
                 version=replacement.version + 1 if replacement else 1,
                 supersedes_payslip_code=replacement.payslip_code if replacement else None,
-                correction_reason='Regenerated from saved monthly inputs' if replacement else None,
+                correction_reason=(correction_reason or replacement.correction_reason or 'Regenerated from saved monthly inputs') if replacement else None,
                 created_by=payroll_admin.user_id,
             )
             snapshot = _build_snapshot(
@@ -357,6 +376,8 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
                 total_deductions=total_deductions,
                 net_pay=net_pay,
             )
+            snapshot["tax_applicable"] = tax_profiles[employee.user_id].tax_applicable
+            snapshot["tax_exemption_reason"] = tax_profiles[employee.user_id].exemption_reason
             snapshot["optional_items"] = optional_items
             payslip.employee_snapshot = snapshot["employee"]
             payslip.calculation_snapshot = snapshot
@@ -369,6 +390,15 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
                 employee_code=employee.employee_code,
             )
             generated_documents.append(stored)
+            if replacement and replacement.lifecycle_status == "published":
+                record_payroll_event(
+                    db, actor_user_id=payroll_admin.user_id, action="payslip_correction_draft_created",
+                    payroll_run_code=payroll_run.payroll_run_code, payslip_code=payslip.payslip_code,
+                    employee_user_id=employee.user_id, details={
+                        "pay_period": payroll_run.pay_period, "version": payslip.version,
+                        "supersedes_payslip_code": str(replacement.payslip_code), "correction_reason": correction_reason,
+                    },
+                )
             for index, (line_type, row) in enumerate(
                 [("earning", row) for row in earnings] + [("deduction", row) for row in deductions], start=1
             ):

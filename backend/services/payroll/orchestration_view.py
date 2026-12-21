@@ -105,6 +105,7 @@ def orchestration_snapshot(db, *, payroll_run_code=None, payslip_limit: int = 20
     if selected is None:
         return {**base, "run": None, "stages": [], "counts": {},
                 "expected_employee_count": len(eligible), "missing_employee_count": len(eligible),
+                "not_generated_count": len(eligible), "published_employee_count": 0,
                 "payslips": [], "activity": []}
 
     counts = _status_counts(db, selected.payroll_run_code)
@@ -147,6 +148,8 @@ def orchestration_snapshot(db, *, payroll_run_code=None, payslip_limit: int = 20
         "counts": {k: int(counts.get(k, 0)) for k in ("draft", "reviewed", "rejected", "published")},
         "expected_employee_count": expected,
         "missing_employee_count": int(completeness["missing_employee_count"]),
+        "not_generated_count": expected - int(completeness["linked_payslip_count"]),
+        "published_employee_count": int(completeness["published_payslip_count"]),
         "payslips": [
             {
                 "payslip_code": str(p.payslip_code),

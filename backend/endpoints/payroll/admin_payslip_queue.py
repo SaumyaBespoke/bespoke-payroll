@@ -2,14 +2,16 @@
 
 from decimal import Decimal
 from uuid import UUID
+from typing import Literal
 
-from fastapi import Request, APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func
+from fastapi import Request, Response, APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 import security
 from database import get_db
 from models.payroll.payslips import nc_payslip
+from models.payroll.nucleus_sync import PayslipNucleusSync
 from models.payroll.runs import nc_payroll_run
 from models.employeeDetails import nc_EmployeeDetails
 from schemas.payroll.payslips import (
@@ -24,11 +26,50 @@ from services.payroll.masking import admin_may_view_amounts, mask_amount
 from services.payroll.payslip_documents import serve_payslip_pdf
 from services.payroll.missing_documents import list_payslips_missing_documents
 from services.payroll.storage_reconciliation import list_payslips_unreadable_documents
-from services.payroll.access import require_payslip_workflow_operator
+from services.payroll.access import require_payslip_workflow_operator, require_active_payroll_admin
+from services.payroll.audit import record_payroll_event
+from services.payroll.report_export import payroll_report_rows, csv_report, excel_report
 from services.payroll.payslip_versions import latest_payslip_version_filter
 
 
 router = APIRouter()
+
+
+def _queue_item(payslip, employee, delivery, is_payroll_admin):
+    return AdminPayslipListItem(
+        payslip_code=str(payslip.payslip_code), employee_user_id=str(employee.user_id),
+        employee_first_name=employee.first_name, employee_last_name=employee.last_name,
+        pay_period=payslip.pay_period, payslip_name=payslip.payslip_name,
+        lifecycle_status=payslip.lifecycle_status, version=payslip.version,
+        created_at=payslip.created_at, reviewed_at=payslip.reviewed_at,
+        rejected_at=payslip.rejected_at, rejection_reason=payslip.rejection_reason,
+        published_at=payslip.published_at,
+        delivery_status=delivery.status if delivery else None,
+        delivery_attempts=delivery.attempts if delivery else None,
+        delivery_error=delivery.last_error if delivery else None,
+        can_view_pdf=is_payroll_admin or admin_may_view_amounts(payslip),
+        **_queue_amounts(payslip),
+    )
+
+
+@router.get("/getPublishedPayslips")
+def get_published_payslips(
+    current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
+    pay_period: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    search: str | None = Query(default=None, max_length=150),
+    offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+):
+    require_active_payroll_admin(current_user, db)
+    query = db.query(nc_payslip, nc_EmployeeDetails, PayslipNucleusSync).join(
+        nc_EmployeeDetails, nc_EmployeeDetails.user_id == nc_payslip.job_code,
+    ).outerjoin(PayslipNucleusSync, PayslipNucleusSync.payslip_code == nc_payslip.payslip_code).filter(nc_payslip.lifecycle_status == "published")
+    if pay_period:
+        query = query.filter(nc_payslip.pay_period == pay_period)
+    if search:
+        query = query.filter(or_(nc_EmployeeDetails.employee_code.icontains(search, autoescape=True), func.concat_ws(" ", nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name).icontains(search, autoescape=True)))
+    total = query.count()
+    rows = query.order_by(nc_payslip.pay_period.desc(), nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name, nc_payslip.version.desc(), nc_payslip.payslip_code).offset(offset).limit(limit).all()
+    return {"total": total, "payslips": [_queue_item(payslip, employee, delivery, True) for payslip, employee, delivery in rows]}
 
 
 @router.get("/getAdminPayslips", response_model=AdminPayslipListResponse)
@@ -42,7 +83,8 @@ def getAdminPayslips(
     limit: int = Query(default=20, ge=1, le=100),
 ):
     """Return a Payroll Admin's payslip queue for one selected monthly run."""
-    require_payslip_workflow_operator(current_user, db)
+    operator = require_payslip_workflow_operator(current_user, db)
+    is_payroll_admin = operator.accessLevel == security.PAYROLL_ADMIN_ACCESS_LEVEL
     payroll_run = db.query(nc_payroll_run).filter(nc_payroll_run.payroll_run_code == payroll_run_code).first()
     if not payroll_run:
         raise HTTPException(status_code=404, detail="Payroll run not found")
@@ -54,7 +96,9 @@ def getAdminPayslips(
         .group_by(nc_payslip.lifecycle_status)
         .all()
     )
-    query = db.query(nc_payslip, nc_EmployeeDetails).join(nc_EmployeeDetails, nc_EmployeeDetails.user_id == nc_payslip.job_code).filter(
+    query = db.query(nc_payslip, nc_EmployeeDetails, PayslipNucleusSync).join(
+        nc_EmployeeDetails, nc_EmployeeDetails.user_id == nc_payslip.job_code
+    ).outerjoin(PayslipNucleusSync, PayslipNucleusSync.payslip_code == nc_payslip.payslip_code).filter(
         nc_payslip.payroll_run_code == payroll_run_code, *queue_filter
     )
     if lifecycle_status:
@@ -67,16 +111,12 @@ def getAdminPayslips(
         total=total, offset=offset, limit=limit, draft_count=status_counts.get("draft", 0),
         reviewed_count=status_counts.get("reviewed", 0), rejected_count=status_counts.get("rejected", 0),
         published_count=status_counts.get("published", 0),
-        payslips=[AdminPayslipListItem(
-            payslip_code=str(payslip.payslip_code), employee_user_id=str(employee.user_id),
-            employee_first_name=employee.first_name, employee_last_name=employee.last_name,
-            pay_period=payslip.pay_period, payslip_name=payslip.payslip_name,
-            lifecycle_status=payslip.lifecycle_status, version=payslip.version,
-            created_at=payslip.created_at, reviewed_at=payslip.reviewed_at,
-            rejected_at=payslip.rejected_at, rejection_reason=payslip.rejection_reason,
-            published_at=payslip.published_at,
-            **_queue_amounts(payslip),
-        ) for payslip, employee in rows],
+        can_export=is_payroll_admin,
+        published_export_count=db.query(nc_payslip).filter(
+            nc_payslip.payroll_run_code == payroll_run_code, nc_payslip.lifecycle_status == "published",
+            latest_payslip_version_filter(published_only=True),
+        ).count() if is_payroll_admin else 0,
+        payslips=[_queue_item(payslip, employee, delivery, is_payroll_admin) for payslip, employee, delivery in rows],
     )
 
 
@@ -109,24 +149,52 @@ def downloadAdminPayslip(
     current_user: dict = Depends(security.get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Let a Payroll Admin download an unpublished payslip version for review.
-
-    Draft, reviewed and rejected versions are open to the reviewer. A
-    published payslip carries real salary figures that belong to the employee
-    alone, so it is refused here unless the admin is that employee.
-    """
+    """Serve a payslip privately, with published access restricted to Payroll Admins."""
     admin = require_payslip_workflow_operator(current_user, db)
-    payslip = db.query(nc_payslip).filter(
-        nc_payslip.payslip_code == payslip_code,
-    ).first()
+    payslip = db.get(nc_payslip, payslip_code)
     if not payslip:
         raise HTTPException(status_code=404, detail="Payslip not found")
-    if not admin_may_view_amounts(payslip) and payslip.job_code != admin.user_id:
-        raise HTTPException(
-            status_code=403,
-            detail="A published payslip can only be opened by the employee it belongs to",
-        )
-    return serve_payslip_pdf(payslip, inline=request.url.path.endswith('/viewAdminPayslip'))
+    if payslip.lifecycle_status == "published":
+        require_active_payroll_admin(current_user, db)
+    inline = request.url.path.endswith("/viewAdminPayslip")
+    response = serve_payslip_pdf(payslip, inline=inline)
+    record_payroll_event(
+        db, actor_user_id=admin.user_id,
+        action="payslip_pdf_viewed" if inline else "payslip_pdf_downloaded",
+        payroll_run_code=payslip.payroll_run_code, payslip_code=payslip.payslip_code,
+        employee_user_id=payslip.job_code,
+        details={"pay_period": payslip.pay_period, "version": payslip.version},
+    )
+    db.commit()
+    return response
+
+
+@router.get("/exportPayrollReport")
+def export_payroll_report(
+    payroll_run_code: UUID, file_format: Literal["csv", "xlsx"],
+    current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
+):
+    """Export the latest published Nucleus metadata per employee for this run."""
+    admin = require_active_payroll_admin(current_user, db)
+    run = db.get(nc_payroll_run, payroll_run_code)
+    if not run:
+        raise HTTPException(404, "Payroll run not found")
+    rows = payroll_report_rows(db, run.payroll_run_code)
+    if not rows:
+        raise HTTPException(409, "No published payslips available for metadata export")
+    content = csv_report(rows) if file_format == "csv" else excel_report(rows)
+    media_type = "text/csv; charset=utf-8" if file_format == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    record_payroll_event(
+        db, actor_user_id=admin.user_id, action="payroll_report_exported",
+        payroll_run_code=run.payroll_run_code,
+        details={"pay_period": run.pay_period, "format": file_format, "employee_count": len(rows)},
+    )
+    db.commit()
+    return Response(content=content, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="payslip-metadata-{run.pay_period}.{file_format}"',
+        "Cache-Control": "no-store, private",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/listPayslipsMissingDocuments", response_model=MissingPayslipDocumentResponse)

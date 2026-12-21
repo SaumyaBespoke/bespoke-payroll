@@ -4,7 +4,11 @@ import { request } from "../lib/api";
 import { useAction, useQuery } from "../lib/hooks";
 import type { Schedule } from "../lib/types";
 export function SettingsPage() {
-  const query = useQuery(() => request<Schedule>("payroll/schedule"), []);
+  const query = useQuery(
+    () => request<Schedule>("payroll/schedule"),
+    [],
+    "schedule",
+  );
   const action = useAction();
   const [day, setDay] = useState<number>();
   const [enabled, setEnabled] = useState<boolean>();
@@ -62,7 +66,7 @@ export function SettingsPage() {
               <dd>{query.data.last_period ?? "—"}</dd>
             </dl>
             <Button type="submit" disabled={action.busy}>
-              Save schedule
+              {action.busy ? "Saving..." : "Save schedule"}
             </Button>
           </form>
         )}

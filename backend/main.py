@@ -14,12 +14,14 @@ from endpoints.payroll import (
 
 from services.payroll.nucleus_sync import run_publication_sync
 from services.payroll.scheduling import run_scheduler
+from services.payroll.storage.reconciliation import run_document_cleanup
 
 
 @asynccontextmanager
 async def lifespan(app):
     stop = asyncio.Event()
-    tasks = [asyncio.create_task(run_publication_sync(stop)), asyncio.create_task(run_scheduler(stop))]
+    tasks = [asyncio.create_task(run_publication_sync(stop)), asyncio.create_task(run_scheduler(stop)),
+             asyncio.create_task(run_document_cleanup(stop))]
     try:
         yield
     finally:

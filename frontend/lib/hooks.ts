@@ -1,31 +1,32 @@
-import { useCallback, useEffect, useState } from "react";
-export function useQuery<T>(load: () => Promise<T>, deps: unknown[]) {
-  const [data, setData] = useState<T>();
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => setRevision((n) => n + 1), []);
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError("");
-    setData(undefined);
-    load()
-      .then((value) => {
-        if (active) setData(value);
-      })
-      .catch((e) => {
-        if (active) setError(e instanceof Error ? e.message : "Request failed");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [...deps, revision]);
-  return { data, loading, error, refresh };
+import { useState } from "react";
+import {
+  useQuery as useTanStackQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+
+export function useQuery<T>(
+  load: () => Promise<T>,
+  deps: unknown[],
+  namespace: string,
+  poll?: (data: T | undefined) => number | false,
+) {
+  const client = useQueryClient();
+  const queryKey = ["payroll", namespace, ...deps];
+  const result = useTanStackQuery({ queryKey, queryFn: load, refetchInterval: poll ? (query) => poll(query.state.data) : false });
+  return {
+    data: result.data,
+    loading: result.isPending,
+    error: result.error instanceof Error ? result.error.message : "",
+    refreshing: result.isFetching && !result.isPending,
+    refresh: (cancelRefetch = false) => {
+      return client.invalidateQueries(
+        { queryKey, exact: true },
+        { cancelRefetch },
+      );
+    },
+  };
 }
+
 export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

@@ -16,6 +16,7 @@
         <div class="docMeta"><div class="docTitle">Annual Tax Projection</div><div class="docSubtitle">Tax Year: <span class="mono">{{ tax_year }}</span></div><div class="docSmall">Version: {{ version }}</div></div>
       </header>
 
+      {% if preview %}<section class="panel"><div class="sectionTitle">Review copy - not published</div></section>{% endif %}
       <section class="panel grid2"><div class="kv"><div class="k">Employee</div><div class="v">{{ employee_name }}</div></div><div class="kv"><div class="k">Statement Type</div><div class="v">{{ tax_regime }} Regime TDS Projection</div></div></section>
 
       <section class="panel">

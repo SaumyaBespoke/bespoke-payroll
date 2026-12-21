@@ -42,27 +42,26 @@ def nucleus_request(path: str, body: dict | None = None) -> dict:
     return result
 
 
-def employee_directory_page(offset: int, limit: int) -> dict:
-    response = nucleus_request("employees?" + urlencode({"offset": offset, "limit": limit, "active_only": "true"}))
-    try:
-        return {
-            "offset": offset, "limit": limit, "total": int(response["total"]),
-            "employees": [
-                {"employee_code": str(row["employee_code"]), "employee_name": row["employee_name"]}
-                for row in response["employees"] if row["is_active"] is True
-            ],
-        }
-    except (KeyError, TypeError, ValueError) as exc:
-        raise NucleusError("Nucleus returned invalid employee directory data") from exc
-
-
-def find_active_employee(employee_code: str) -> dict | None:
+def fetch_employee_directory() -> list[dict]:
+    employees = []
     offset, limit = 0, 500
     while True:
-        page = employee_directory_page(offset, limit)
-        for employee in page["employees"]:
-            if employee["employee_code"] == employee_code:
-                return employee
-        offset += limit
-        if offset >= page["total"]:
-            return None
+        response = nucleus_request("employees?" + urlencode({
+            "offset": offset, "limit": limit, "active_only": "false",
+        }))
+        try:
+            rows = response["employees"]
+            total = int(response["total"])
+            for row in rows:
+                if row["is_active"] is True and not all(field in row for field in (
+                    "designation", "bank_name", "account_number", "pan_number", "uan_number"
+                )):
+                    raise ValueError("Incomplete employee profile")
+                employees.append({**row, "employee_code": str(int(row["employee_code"]))})
+            offset += len(rows)
+            if offset >= total:
+                return employees
+            if not rows:
+                raise ValueError("Incomplete employee directory")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise NucleusError("Nucleus returned invalid employee directory data") from exc

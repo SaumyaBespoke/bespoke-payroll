@@ -40,9 +40,14 @@ class ResolvedPayslipDocument:
     content: Optional[bytes] = None
 
 
-def payslip_filename(employee_code: str, pay_period: str, version: int) -> str:
+def payslip_filename(employee_code: str, pay_period: str, version: int, *, payslip_code: str | None = None) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,50}", employee_code):
         raise PayslipDocumentStorageError("Invalid employee code for PDF storage")
     if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", pay_period) or version < 1:
         raise PayslipDocumentStorageError("Invalid pay period or version for PDF storage")
-    return f"PAYSLIP_{employee_code}_{pay_period}_v{version}.pdf"
+    suffix = ""
+    if payslip_code is not None:
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", payslip_code):
+            raise PayslipDocumentStorageError("Invalid payslip identifier for PDF storage")
+        suffix = f"_{payslip_code}"
+    return f"PAYSLIP_{employee_code}_{pay_period}_v{version}{suffix}.pdf"

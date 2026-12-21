@@ -2,7 +2,7 @@
 
 import uuid
 
-from sqlalchemy import CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, UniqueConstraint, text
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func
 
@@ -53,6 +53,9 @@ class nc_employee_tax_profile(Base):
     employee_user_id = Column(UUID(as_uuid=True), ForeignKey("nc_employee_details.user_id"), nullable=False, index=True)
     tax_year = Column(String(7), nullable=False, index=True)
     tax_regime = Column(String(10), nullable=False, default="new")
+    tax_applicable = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    exemption_reason = Column(String(500), nullable=True)
+    tax_applicability_revision = Column(Integer, nullable=False, default=0, server_default=text("0"))
     residency_status = Column(String(30), nullable=False, default="resident")
     employment_start_date = Column(Date, nullable=True)
     employment_end_date = Column(Date, nullable=True)

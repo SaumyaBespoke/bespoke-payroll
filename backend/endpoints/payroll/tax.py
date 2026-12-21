@@ -1,16 +1,17 @@
 """Payroll Admin annual income-tax policy and computation endpoints."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_
+from sqlalchemy import or_, func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import security
 from database import get_db
 from models.employeeDetails import nc_EmployeeDetails
+from models.compensationDetails import nc_CompensationDetails
 from models.payroll.tax import nc_annual_tax_computation, nc_employee_tax_profile, nc_tax_policy_version
 from schemas.payroll.tax import (
     ActivateTaxPolicyRequest, CalculateAnnualTaxRequest, CreateTaxPolicyRequest,
@@ -18,7 +19,10 @@ from schemas.payroll.tax import (
     TaxComputationListResponse, TaxComputationResponse,
 )
 from services.payroll.audit import record_payroll_event
-from services.payroll.tax_statement_pdf import delete_generated_tax_statement, generate_tax_statement_pdf, serve_tax_statement
+from services.payroll.tax_statement_pdf import delete_generated_tax_statement, generate_tax_statement_pdf, serve_tax_statement, preview_tax_statement_pdf
+from services.payroll.storage.coordination import protect_document_write
+from services.payroll.pdf_storage import private_pdf_response
+from services.payroll.storage import PayslipDocumentStorageError
 from services.payroll.tax_workflow import (
     active_tax_policy,
     create_policy_activation_drafts,
@@ -28,6 +32,67 @@ from services.payroll.access import require_active_payroll_admin
 
 
 router = APIRouter()
+
+
+@router.get("/getTaxOverview")
+def get_tax_overview(tax_year: str = Query(..., pattern=r"^\d{4}-\d{2}$"), current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
+    require_active_payroll_admin(current_user, db)
+    year = int(tax_year[:4])
+    if not 1 <= year < 9999 or tax_year[-2:] != str(year + 1)[-2:].zfill(2):
+        raise HTTPException(422, "Enter a valid financial year")
+    policies = db.query(nc_tax_policy_version).filter_by(country_code="IN", jurisdiction_code="national", tax_year=tax_year).order_by(nc_tax_policy_version.created_at.desc()).all()
+    active = {policy.tax_regime: policy.tax_policy_code for policy in policies if policy.lifecycle_status == "active"}
+    employees = db.query(nc_EmployeeDetails).order_by(nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name).all()
+    profiles = {profile.employee_user_id: profile for profile in db.query(nc_employee_tax_profile).filter_by(tax_year=tax_year).all()}
+    salary_ids = {job_code for (job_code,) in db.query(nc_CompensationDetails.job_code).filter(
+        nc_CompensationDetails.deleted.is_(False), nc_CompensationDetails.effective_from <= date(year + 1, 3, 31),
+        or_(nc_CompensationDetails.effective_to.is_(None), nc_CompensationDetails.effective_to >= date(year, 4, 1)),
+    ).distinct().all()}
+    latest = {}
+    for item in db.query(nc_annual_tax_computation).filter_by(tax_year=tax_year).order_by(nc_annual_tax_computation.version.desc()).all():
+        latest.setdefault(item.employee_user_id, item)
+    rows = []
+    for employee in employees:
+        profile = profiles.get(employee.user_id)
+        item = latest.get(employee.user_id)
+        if employee.deleted:
+            if not item:
+                continue
+            readiness = "inactive"
+        elif not profile or profile.lifecycle_status != "approved":
+            readiness = "profile_required"
+        elif not profile.tax_applicable:
+            readiness = "exempt"
+        elif profile.tax_regime not in active:
+            readiness = "policy_required"
+        elif employee.job_code not in salary_ids:
+            readiness = "salary_required"
+        elif not item or item.tax_policy_code != active[profile.tax_regime] or (item.calculation_snapshot or {}).get("tax_applicability_revision", 0) != profile.tax_applicability_revision:
+            readiness = "ready_to_calculate"
+        else:
+            readiness = item.lifecycle_status
+        rows.append({
+            "employee": {"employee_id": str(employee.user_id), "employee_code": employee.employee_code, "full_name": employee.full_name, "designation": employee.designation, "department": employee.department, "work_location": employee.work_location, "active": not employee.deleted},
+            "regime": profile.tax_regime if profile else None, "readiness": readiness,
+            "computation": _item(item) if item else None,
+        })
+    return {
+        "employees": rows,
+        "policies": [
+            {
+                "tax_policy_code": str(policy.tax_policy_code),
+                "tax_regime": policy.tax_regime,
+                "version": policy.version,
+                "effective_from": policy.effective_from,
+                "effective_to": policy.effective_to,
+                "created_at": policy.created_at,
+                "approved_at": policy.approved_at,
+                "lifecycle_status": policy.lifecycle_status,
+                "rules": policy.rules,
+            }
+            for policy in policies
+        ],
+    }
 
 
 def _item(item: nc_annual_tax_computation) -> TaxComputationItem:
@@ -148,6 +213,27 @@ def activate_tax_policy(
     }
 
 
+@router.get("/getEmployeeTaxProfile")
+def get_employee_tax_profile(
+    employee_id: UUID, tax_year: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
+):
+    require_active_payroll_admin(current_user, db)
+    _employee(db, employee_id)
+    profile = db.query(nc_employee_tax_profile).filter(
+        nc_employee_tax_profile.employee_user_id == employee_id,
+        nc_employee_tax_profile.tax_year == tax_year,
+    ).first()
+    if profile is None:
+        return {"profile": None}
+    return {"profile": {
+        "tax_year": profile.tax_year, "tax_regime": profile.tax_regime,
+        "tax_applicable": profile.tax_applicable, "exemption_reason": profile.exemption_reason,
+        "employment_start_date": profile.employment_start_date,
+        "employment_end_date": profile.employment_end_date,
+    }}
+
+
 @router.post("/saveEmployeeTaxProfile")
 def save_employee_tax_profile(
     request: SaveEmployeeTaxProfileRequest, current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)
@@ -162,6 +248,8 @@ def save_employee_tax_profile(
     if profile is None:
         profile = nc_employee_tax_profile(
             employee_user_id=request.employee_user_id, tax_year=request.tax_year, tax_regime=request.tax_regime,
+            tax_applicable=request.tax_applicable if request.tax_applicable is not None else True,
+            exemption_reason=(request.exemption_reason or "").strip() or None if request.tax_applicable is False else None,
             residency_status="resident", employment_start_date=request.employment_start_date,
             employment_end_date=request.employment_end_date, other_income=0,
             previous_employer_taxable_income=0, previous_employer_tds=0, declarations={},
@@ -174,6 +262,13 @@ def save_employee_tax_profile(
         # left by earlier experimental versions so they cannot be mistaken for
         # supported inputs.
         profile.tax_regime = request.tax_regime
+        if request.tax_applicable is not None and profile.tax_applicable != request.tax_applicable:
+            profile.tax_applicability_revision += 1
+            profile.tax_applicable = request.tax_applicable
+        if profile.tax_applicable:
+            profile.exemption_reason = None
+        elif "exemption_reason" in request.model_fields_set:
+            profile.exemption_reason = (request.exemption_reason or "").strip() or None
         profile.residency_status = "resident"
         profile.other_income = 0
         profile.previous_employer_taxable_income = 0
@@ -189,7 +284,7 @@ def save_employee_tax_profile(
         profile.updated_at = datetime.now(timezone.utc)
     try:
         db.flush()
-        record_payroll_event(db, actor_user_id=admin.user_id, action="employee_tax_profile_saved", employee_user_id=request.employee_user_id, details={"tax_year": request.tax_year, "tax_regime": request.tax_regime})
+        record_payroll_event(db, actor_user_id=admin.user_id, action="employee_tax_profile_saved", employee_user_id=request.employee_user_id, details={"tax_year": request.tax_year, "tax_regime": request.tax_regime, "tax_applicable": profile.tax_applicable, "exemption_reason": profile.exemption_reason})
         employee = _employee(db, request.employee_user_id)
         draft = create_salary_only_tax_draft(
             db,
@@ -207,7 +302,13 @@ def save_employee_tax_profile(
     except SQLAlchemyError:
         db.rollback()
         raise
-    return {"status": "success", "message": "Employee tax profile saved; annual tax draft created" if draft else "Employee tax profile saved; annual tax draft will be created after salary setup and an active tax policy are available", "tax_profile_code": str(profile.tax_profile_code), "tax_computation_code": str(draft.tax_computation_code) if draft else None}
+    if not profile.tax_applicable:
+        message = "Tax exemption saved; annual tax calculation is not required"
+    elif draft:
+        message = "Employee tax profile saved; annual tax calculation ready"
+    else:
+        message = "Employee tax profile saved; annual tax draft will be created after salary setup and an active tax policy are available"
+    return {"status": "success", "message": message, "tax_profile_code": str(profile.tax_profile_code), "tax_computation_code": str(draft.tax_computation_code) if draft else None}
 
 
 @router.post("/calculateAnnualTax", response_model=TaxComputationResponse, status_code=status.HTTP_201_CREATED)
@@ -223,6 +324,8 @@ def calculate_annual_tax(
     ).first()
     if not profile:
         raise HTTPException(status_code=409, detail="An approved employee tax profile is required before calculation")
+    if not profile.tax_applicable:
+        raise HTTPException(409, "Employee has an approved tax exemption for this financial year")
     policy = active_tax_policy(db, request.tax_year, profile.tax_regime)
     if not policy:
         raise HTTPException(
@@ -236,6 +339,8 @@ def calculate_annual_tax(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    if computation is None:
+        raise HTTPException(409, "An effective salary structure is required before tax calculation")
     try:
         db.commit()
         db.refresh(computation)
@@ -245,7 +350,21 @@ def calculate_annual_tax(
     except SQLAlchemyError:
         db.rollback()
         raise
-    return TaxComputationResponse(status="success", message="Annual tax computation created as draft", computation=_item(computation))
+    return TaxComputationResponse(status="success", message="Annual tax calculation ready", computation=_item(computation))
+
+
+def _require_current_tax_computation(db: Session, computation: nc_annual_tax_computation):
+    profile = db.query(nc_employee_tax_profile).filter_by(tax_profile_code=computation.tax_profile_code).with_for_update().first()
+    snapshot = computation.calculation_snapshot or {}
+    if (not profile or profile.lifecycle_status != "approved" or not profile.tax_applicable
+            or snapshot.get("tax_applicability_revision", 0) != profile.tax_applicability_revision
+            or snapshot.get("employment_start_date") != (profile.employment_start_date.isoformat() if profile.employment_start_date else None)
+            or snapshot.get("employment_end_date") != (profile.employment_end_date.isoformat() if profile.employment_end_date else None)):
+        raise HTTPException(409, "Employee tax profile changed; calculate a new annual tax draft")
+    policy = active_tax_policy(db, computation.tax_year, profile.tax_regime)
+    latest = db.query(nc_annual_tax_computation.tax_computation_code).filter_by(employee_user_id=computation.employee_user_id, tax_year=computation.tax_year).order_by(nc_annual_tax_computation.version.desc()).first()
+    if not policy or policy.tax_policy_code != computation.tax_policy_code or not latest or latest[0] != computation.tax_computation_code:
+        raise HTTPException(409, "A newer tax calculation or policy is available. Select the latest calculation.")
 
 
 @router.post("/reviewAnnualTax", response_model=TaxComputationResponse)
@@ -256,6 +375,7 @@ def review_annual_tax(request: TaxComputationActionRequest, current_user: dict =
         raise HTTPException(status_code=404, detail="Annual tax computation not found")
     if computation.lifecycle_status != "draft":
         raise HTTPException(status_code=409, detail="Only draft annual tax computations can be reviewed")
+    _require_current_tax_computation(db, computation)
     computation.lifecycle_status = "reviewed"
     try:
         record_payroll_event(db, actor_user_id=admin.user_id, action="annual_tax_reviewed", employee_user_id=computation.employee_user_id, details={"tax_computation_code": str(computation.tax_computation_code)})
@@ -273,22 +393,31 @@ def publish_annual_tax(request: TaxComputationActionRequest, current_user: dict 
         raise HTTPException(status_code=404, detail="Annual tax computation not found")
     if computation.lifecycle_status != "reviewed":
         raise HTTPException(status_code=409, detail="Only reviewed annual tax computations can be published")
-    computation.lifecycle_status = "published"; computation.published_by = admin.user_id; computation.published_at = datetime.now(timezone.utc)
+    _require_current_tax_computation(db, computation)
     generated_path = None
     try:
+        protect_document_write(db)
+        computation.lifecycle_status = "published"
+        computation.published_by = admin.user_id
+        computation.published_at = datetime.now(timezone.utc)
         employee_user = db.get(nc_EmployeeDetails, computation.employee_user_id)
-        employee_name = employee_user.full_name if employee_user else "Employee"
-        generated_path = generate_tax_statement_pdf(computation=computation, employee_name=employee_name)
+        if not employee_user:
+            raise HTTPException(409, "Employee details are unavailable")
+        generated_path = generate_tax_statement_pdf(computation=computation, employee_name=employee_user.full_name, employee_code=employee_user.employee_code)
         computation.statement_file_path = generated_path
         db.flush()
         record_payroll_event(db, actor_user_id=admin.user_id, action="annual_tax_published", employee_user_id=computation.employee_user_id, details={"tax_computation_code": str(computation.tax_computation_code)})
         db.commit()
+    except PayslipDocumentStorageError as exc:
+        db.rollback()
+        delete_generated_tax_statement(generated_path)
+        raise HTTPException(503, detail=str(exc)) from exc
     except Exception:
         db.rollback()
         delete_generated_tax_statement(generated_path)
         raise
     db.refresh(computation)
-    return TaxComputationResponse(status="success", message="Annual tax computation published", computation=_item(computation))
+    return TaxComputationResponse(status="success", message="Annual tax statement generated", computation=_item(computation))
 
 
 @router.get("/getEmployeeAnnualTax", response_model=TaxComputationListResponse)
@@ -311,6 +440,38 @@ def get_employee_annual_tax(
         status="success", message="Annual tax computations fetched",
         total=len(computations), computations=[_item(item) for item in computations],
     )
+
+
+@router.get("/getPublishedAnnualTaxStatements")
+def get_published_annual_tax_statements(
+    current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
+    tax_year: str | None = Query(None, pattern=r"^\d{4}-\d{2}$"),
+    search: str | None = Query(None, max_length=150), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+):
+    require_active_payroll_admin(current_user, db)
+    query = db.query(nc_annual_tax_computation, nc_EmployeeDetails).join(nc_EmployeeDetails, nc_EmployeeDetails.user_id == nc_annual_tax_computation.employee_user_id).filter(nc_annual_tax_computation.lifecycle_status == "published")
+    if tax_year:
+        query = query.filter(nc_annual_tax_computation.tax_year == tax_year)
+    if search:
+        query = query.filter(or_(nc_EmployeeDetails.employee_code.icontains(search, autoescape=True), func.concat_ws(" ", nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name).icontains(search, autoescape=True)))
+    total = query.count()
+    rows = query.order_by(nc_annual_tax_computation.tax_year.desc(), nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name, nc_annual_tax_computation.version.desc(), nc_annual_tax_computation.tax_computation_code).offset(offset).limit(limit).all()
+    return {"total": total, "statements": [{"employee_name": employee.full_name, "employee_code": employee.employee_code, "computation": _item(computation)} for computation, employee in rows]}
+
+
+@router.get("/previewAnnualTaxStatement")
+def preview_annual_tax_statement(tax_computation_code: UUID = Query(...), current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
+    require_active_payroll_admin(current_user, db)
+    computation = db.get(nc_annual_tax_computation, tax_computation_code)
+    if not computation:
+        raise HTTPException(404, "Annual tax calculation not found")
+    filename = f"annual-tax-{computation.tax_year}.pdf"
+    if computation.lifecycle_status == "published":
+        return serve_tax_statement(computation.statement_file_path, filename=filename)
+    employee = db.get(nc_EmployeeDetails, computation.employee_user_id)
+    if not employee:
+        raise HTTPException(404, "Employee not found")
+    return private_pdf_response(preview_tax_statement_pdf(computation=computation, employee_name=employee.full_name), filename=filename)
 
 
 @router.get("/downloadAnnualTaxStatement")

@@ -3,7 +3,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import insert
 
@@ -12,6 +12,7 @@ from database import get_db
 from models.employeeDetails import nc_EmployeeDetails
 from models.payroll.settings import PayrollMonthlyInput, PayrollSchedule
 from services.payroll.access import require_active_payroll_admin
+from services.payroll.audit import record_payroll_event
 from services.payroll.calculation_rules import pay_period_dates
 from services.payroll.scheduling import local_today, next_scheduled_date
 
@@ -48,18 +49,18 @@ def update_schedule(body: ScheduleInput, current_user: dict = Depends(security.g
 
 class OptionalItem(BaseModel):
     label: str = Field(min_length=1, max_length=100, pattern=r".*\S.*")
-    kind: Literal["earning", "deduction", "reimbursement", "display"]
-    amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
-    value: str | None = Field(default=None, min_length=1, max_length=200)
+    kind: Literal["earning", "deduction"]
+    amount: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
 
-    @model_validator(mode="after")
-    def check_value(self):
-        if self.kind == "display":
-            if self.amount is not None or not self.value or not self.value.strip():
-                raise ValueError("Display items require a value and no amount")
-        elif self.amount is None or self.value is not None:
-            raise ValueError("Monetary items require an amount and no display value")
-        return self
+
+def editable_monthly_items(items):
+    # Older reimbursement items already increased pay. Show them as earnings
+    # while retaining historical display-only data on saved records.
+    return [
+        {"label": item["label"], "kind": "earning" if item["kind"] == "reimbursement" else item["kind"],
+         "amount": item["amount"]}
+        for item in items if item["kind"] != "display"
+    ]
 
 
 class MonthlyInput(BaseModel):
@@ -83,7 +84,7 @@ def get_monthly_inputs(employee_id: UUID, pay_period: str, current_user: dict = 
     require_active_payroll_admin(current_user, db)
     validate_employee_period(db, employee_id, pay_period)
     row = db.get(PayrollMonthlyInput, (employee_id, pay_period))
-    return {"items": row.items if row else []}
+    return {"items": editable_monthly_items(row.items) if row else []}
 
 
 @router.put("/employees/{employee_id}/monthly-inputs/{pay_period}")
@@ -91,7 +92,12 @@ def save_monthly_inputs(employee_id: UUID, pay_period: str, body: MonthlyInput, 
     actor = require_active_payroll_admin(current_user, db)
     validate_employee_period(db, employee_id, pay_period)
     items = [item.model_dump(mode="json") for item in body.items]
-    statement = insert(PayrollMonthlyInput).values(employee_id=employee_id, pay_period=pay_period, items=items, updated_by=actor.user_id)
-    db.execute(statement.on_conflict_do_update(index_elements=["employee_id", "pay_period"], set_={"items": items, "updated_by": actor.user_id}))
+    existing = db.query(PayrollMonthlyInput).filter_by(employee_id=employee_id, pay_period=pay_period).with_for_update().first()
+    legacy = [item for item in existing.items if item["kind"] == "display"] if existing else []
+    stored_items = items + legacy
+    statement = insert(PayrollMonthlyInput).values(employee_id=employee_id, pay_period=pay_period, items=stored_items, updated_by=actor.user_id)
+    db.execute(statement.on_conflict_do_update(index_elements=["employee_id", "pay_period"], set_={"items": stored_items, "updated_by": actor.user_id}))
+    record_payroll_event(db, actor_user_id=actor.user_id, action="monthly_inputs_updated",
+                         employee_user_id=employee_id, details={"pay_period": pay_period, "item_count": len(items)})
     db.commit()
     return {"items": items}

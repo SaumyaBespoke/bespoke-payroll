@@ -1,28 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  backendUrl,
-  sameOrigin,
-  sessionCookie,
-} from "../../../../lib/server-api";
+import { backendUrl, sameOrigin } from "../../../../lib/server-api";
+import { payrollAccessToken } from "../../../../lib/auth";
 
 const readRoutes = new Set([
   "employees",
-  "employees/directory",
   "getPayrollRuns",
   "getAdminPayslips",
+  "getPublishedPayslips",
+  "exportPayrollReport",
   "getActiveCompensation",
   "getCompensationHistory",
   "getPayrollAuditEvents",
   "getPayrollRunCompleteness",
   "getEmployeeAnnualTax",
+  "getPublishedAnnualTaxStatements",
+  "previewAnnualTaxStatement",
+  "getTaxOverview",
+  "getEmployeeTaxProfile",
   "downloadAnnualTaxStatement",
   "viewAdminPayslip",
   "downloadAdminPayslip",
   "orchestration/payroll",
+  "orchestration/payroll/readiness",
   "payroll/schedule",
 ]);
 const writeRoutes = new Set([
-  "employees",
+  "employees/sync",
   "createCompensationVersion",
   "saveEmployeeTaxProfile",
   "createTaxPolicy",
@@ -30,6 +33,7 @@ const writeRoutes = new Set([
   "calculateAnnualTax",
   "reviewAnnualTax",
   "publishAnnualTax",
+  "publishPayrollRun",
   "orchestration/payroll/generate",
   "orchestration/payroll/approve-and-publish",
   "reviewPayslip",
@@ -38,6 +42,7 @@ const writeRoutes = new Set([
   "correctPayslip",
   "replaceRejectedPayslip",
 ]);
+const profile = /^employees\/[0-9a-f-]+$/i;
 const monthly = /^employees\/[0-9a-f-]+\/monthly-inputs\/\d{4}-\d{2}$/i;
 const status = /^payslips\/[0-9a-f-]+\/nucleus-sync$/i;
 const regenerate = /^payslips\/[0-9a-f-]+\/regenerate$/i;
@@ -49,10 +54,16 @@ async function proxy(
   const method = request.method;
   const allowed =
     method === "GET"
-      ? readRoutes.has(path) || monthly.test(path) || status.test(path)
+      ? readRoutes.has(path) ||
+        profile.test(path) ||
+        monthly.test(path) ||
+        status.test(path)
       : method === "PUT"
-        ? path === "payroll/schedule" || monthly.test(path)
-        : writeRoutes.has(path) || regenerate.test(path);
+        ? path === "payroll/schedule" ||
+          profile.test(path) ||
+          monthly.test(path)
+        : writeRoutes.has(path) ||
+          regenerate.test(path);
   if (!allowed)
     return NextResponse.json(
       { detail: "Unknown Payroll route" },
@@ -63,7 +74,7 @@ async function proxy(
       { detail: "Invalid request origin" },
       { status: 403 },
     );
-  const token = request.cookies.get(sessionCookie)?.value;
+  const token = await payrollAccessToken(request);
   if (!token)
     return NextResponse.json({ detail: "Please sign in" }, { status: 401 });
   try {
@@ -91,7 +102,6 @@ async function proxy(
       status: upstream.status,
       headers,
     });
-    if (upstream.status === 401) reply.cookies.delete(sessionCookie);
     return reply;
   } catch {
     return NextResponse.json(

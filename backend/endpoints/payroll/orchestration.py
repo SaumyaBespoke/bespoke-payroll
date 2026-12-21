@@ -19,9 +19,10 @@ from services.payroll.access import require_payslip_workflow_operator, require_a
 from models.payroll.runs import nc_payroll_run
 from models.payroll.payslips import nc_payslip
 from schemas.payroll.runs import CalculatePayrollRunRequest
-from services.payroll.calculation import calculate_payroll_run
+from services.payroll.calculation import calculate_payroll_run, eligible_payroll_employee_query, resolve_payroll_readiness
+from models.employeeDetails import nc_EmployeeDetails
 from services.payroll.payslip_versions import has_newer_payslip_version
-from services.payroll.orchestration_view import approve_and_publish, generate_for_period, orchestration_snapshot
+from services.payroll.orchestration_view import OPEN_RUN_STATES, approve_and_publish, generate_for_period, orchestration_snapshot
 
 router = APIRouter()
 
@@ -55,6 +56,32 @@ def payroll_orchestration(
     return orchestration_snapshot(db, payroll_run_code=payroll_run_code)
 
 
+@router.get("/orchestration/payroll/readiness")
+def payroll_readiness(
+    pay_period: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    current_user: dict = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List the active employees and their draft-generation readiness for a month."""
+    require_payslip_workflow_operator(current_user, db)
+    if pay_period.startswith("0000"):
+        raise HTTPException(422, "Invalid payroll year")
+    employees = eligible_payroll_employee_query(db).order_by(nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name).all()
+    ready, skipped, _, _ = resolve_payroll_readiness(db, employees=employees, pay_period=pay_period)
+    ready_ids = {employee.user_id for employee, _, _ in ready}
+    skipped_by_id = {item["employee_user_id"]: item for item in skipped}
+    run = db.query(nc_payroll_run).filter_by(pay_period=pay_period).first()
+    rows = []
+    for employee in employees:
+        issue = skipped_by_id.get(str(employee.user_id))
+        if employee.user_id in ready_ids:
+            readiness, reason = "ready", None
+        else:
+            readiness, reason = issue["status"], issue["reason"]
+        rows.append({"employee_id": str(employee.user_id), "employee_code": employee.employee_code, "full_name": employee.full_name, "status": readiness, "reason": reason})
+    return {"pay_period": pay_period, "employees": rows, "ready_count": len(ready_ids), "can_generate": run is None or run.lifecycle_status in OPEN_RUN_STATES}
+
+
 @router.post("/orchestration/payroll/generate")
 def payroll_orchestration_generate(
     body: GenerateRequest,
@@ -81,17 +108,24 @@ def payroll_orchestration_approve_and_publish(
     )
 
 
+class RegenerateRequest(BaseModel):
+    correction_reason: str | None = Field(default=None, max_length=500)
+
+
 @router.post("/payslips/{payslip_code}/regenerate")
-def regenerate_draft(payslip_code: UUID, current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
+def regenerate_draft(payslip_code: UUID, body: RegenerateRequest | None = None, current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
     actor = require_active_payroll_admin(current_user, db)
     source = db.get(nc_payslip, payslip_code)
     if not source or not source.payroll_run_code:
         raise HTTPException(404, "Monthly payslip not found")
     run = db.query(nc_payroll_run).filter_by(payroll_run_code=source.payroll_run_code).with_for_update().one()
     db.refresh(source, with_for_update=True)
-    if source.lifecycle_status == "published" or has_newer_payslip_version(db, source):
-        raise HTTPException(409, "Select the latest unpublished payslip")
+    if has_newer_payslip_version(db, source):
+        raise HTTPException(409, "Select the latest payslip version")
+    reason = (body.correction_reason or "").strip() if body else ""
+    if source.lifecycle_status == "published" and not reason:
+        raise HTTPException(422, "A correction reason is required for a published payslip")
     request = CalculatePayrollRunRequest(payroll_run_code=run.payroll_run_code,
         employee_user_ids=[source.job_code], payment_date=source.payment_date)
-    result = calculate_payroll_run(db, payroll_run=run, payroll_admin=actor, calculation_request=request, replacement=source)
+    result = calculate_payroll_run(db, payroll_run=run, payroll_admin=actor, calculation_request=request, replacement=source, correction_reason=reason or None)
     return {"generated_payslip_count": result.generated_payslip_count, "skipped_employees": result.skipped_employees}

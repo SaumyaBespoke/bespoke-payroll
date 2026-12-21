@@ -60,6 +60,17 @@ def _submit(row: PayslipNucleusSync, predecessor: UUID | None) -> UUID:
     raise NucleusError("Nucleus returned an invalid publication receipt")
 
 
+def publication_predecessor(db, supersedes: UUID | None) -> PayslipNucleusSync | None:
+    """Find the earlier version queued for publication, skipping unpublished drafts."""
+    while supersedes is not None:
+        earlier = db.get(PayslipNucleusSync, supersedes)
+        if earlier is not None:
+            return earlier
+        previous = db.get(nc_payslip, supersedes)
+        supersedes = previous.supersedes_payslip_code if previous else None
+    return None
+
+
 def _deliver_one() -> bool:
     now = datetime.now(timezone.utc)
     with SessionLocal.begin() as db:
@@ -75,13 +86,8 @@ def _deliver_one() -> bool:
             return False
         row, supersedes = entry
         predecessor = None
-        while supersedes is not None:
-            earlier = db.get(PayslipNucleusSync, supersedes)
-            if earlier is None:
-                previous = db.get(nc_payslip, supersedes)
-                supersedes = previous.supersedes_payslip_code if previous else None
-                continue
-            # A replacement for a rejected draft has no published predecessor.
+        earlier = publication_predecessor(db, supersedes)
+        if earlier is not None:
             if earlier.status == "pending":
                 row.next_attempt_at = now + timedelta(seconds=15)
                 return True
@@ -90,7 +96,6 @@ def _deliver_one() -> bool:
                 row.last_error = "Previous version was rejected by Nucleus"
                 return True
             predecessor = earlier.nucleus_payslip_code
-            break
         row.attempts += 1
         try:
             row.nucleus_payslip_code = _submit(row, predecessor)

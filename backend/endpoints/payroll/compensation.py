@@ -12,6 +12,7 @@ from database import get_db
 from models.compensationDetails import nc_CompensationDetails
 from models.employeeDetails import nc_EmployeeDetails
 from models.payroll.tax import nc_employee_tax_profile
+from models.payroll.payslips import nc_payslip
 from services.payroll.audit import record_payroll_event
 from services.payroll.tax_calculation import tax_year_for_period
 from services.payroll.tax_workflow import create_salary_only_tax_draft
@@ -98,6 +99,7 @@ def createCompensationVersion(
             nc_EmployeeDetails.user_id == compensation_request.employee_user_id,
             or_(nc_EmployeeDetails.deleted.is_(False), nc_EmployeeDetails.deleted.is_(None)),
         )
+        .with_for_update()
         .first()
     )
     if not employee:
@@ -122,16 +124,39 @@ def createCompensationVersion(
     if compensation_request.professional_tax > 0 and not compensation_request.professional_tax_state:
         raise HTTPException(status_code=422, detail="Professional tax state is required when Professional Tax is greater than zero")
 
+    latest_compensation = (
+        db.query(nc_CompensationDetails)
+        .filter(
+            nc_CompensationDetails.job_code == employee.job_code,
+            or_(nc_CompensationDetails.deleted.is_(False), nc_CompensationDetails.deleted.is_(None)),
+        )
+        .order_by(nc_CompensationDetails.effective_from.desc())
+        .with_for_update()
+        .first()
+    )
+    same_effective_date = (
+        legacy_compensation is None and latest_compensation is not None
+        and latest_compensation.effective_from == compensation_request.effective_from
+    )
+    if same_effective_date and db.query(nc_payslip.payslip_code).filter(
+        nc_payslip.compensation_code == latest_compensation.tid
+    ).first() is not None:
+        raise HTTPException(status_code=409, detail="This salary version has been used in a payslip. Create a later effective salary version or correct the payslip.")
+    editable_compensation = legacy_compensation if legacy_compensation is not None else (
+        latest_compensation if same_effective_date else None
+    )
+
     # Legacy rows predate effective salary versions. The first Payroll Admin
     # save adopts that row as the initial version instead of forcing manual SQL.
-    if legacy_compensation:
-        _validate_effective_date_for_salary_version(
-            db,
-            employee_user_id=employee.user_id,
-            effective_from=compensation_request.effective_from,
-            has_existing_version=False,
-        )
-        compensation = legacy_compensation
+    if editable_compensation is not None:
+        if legacy_compensation is not None:
+            _validate_effective_date_for_salary_version(
+                db,
+                employee_user_id=employee.user_id,
+                effective_from=compensation_request.effective_from,
+                has_existing_version=False,
+            )
+        compensation = editable_compensation
         compensation.status = 1
         compensation.deleted = False
         compensation.basic_salary = compensation_request.basic_salary
@@ -157,7 +182,7 @@ def createCompensationVersion(
         compensation.salary_revision_reason = (
             compensation_request.salary_revision_reason.strip()
             if compensation_request.salary_revision_reason
-            else "Initial effective-dated salary setup"
+            else ("Initial effective-dated salary setup" if legacy_compensation is not None else "Salary details amended before payslip generation")
         )
         compensation.updated_by = payroll_admin.user_id
         compensation.update_time = datetime.now(timezone.utc)
@@ -173,7 +198,7 @@ def createCompensationVersion(
             record_payroll_event(
                 db,
                 actor_user_id=payroll_admin.user_id,
-                action="legacy_compensation_adopted",
+                action="legacy_compensation_adopted" if legacy_compensation is not None else "compensation_amended",
                 employee_user_id=employee.user_id,
                 details={"effective_from": compensation_request.effective_from.isoformat()},
             )
@@ -184,20 +209,10 @@ def createCompensationVersion(
             raise
         return CreateCompensationVersionResponse(
             status="success",
-            message=("Legacy compensation adopted; annual tax draft created for review" if automatic_tax_draft else "Legacy compensation adopted as the initial effective salary version"),
+            message=("Salary structure saved; annual tax calculation ready" if automatic_tax_draft else "Salary structure saved"),
             compensation=_compensation_item(compensation, employee.user_id),
         )
 
-    latest_compensation = (
-        db.query(nc_CompensationDetails)
-        .filter(
-            nc_CompensationDetails.job_code == employee.job_code,
-            or_(nc_CompensationDetails.deleted.is_(False), nc_CompensationDetails.deleted.is_(None)),
-        )
-        .order_by(nc_CompensationDetails.effective_from.desc())
-        .with_for_update()
-        .first()
-    )
     _validate_effective_date_for_salary_version(
         db,
         employee_user_id=employee.user_id,
@@ -276,7 +291,7 @@ def createCompensationVersion(
 
     return CreateCompensationVersionResponse(
         status="success",
-        message=("Compensation version created; annual tax draft created for review" if automatic_tax_draft else "Compensation version created successfully"),
+        message=("Compensation version created; annual tax calculation ready" if automatic_tax_draft else "Compensation version created successfully"),
         compensation=_compensation_item(compensation, employee.user_id),
     )
 

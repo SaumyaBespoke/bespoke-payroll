@@ -67,6 +67,8 @@ def apply_payroll_run_publication(db, *, payroll_run, payroll_admin, payslip_cod
         raise HTTPException(status_code=409, detail="No payslips are available for publication")
     payslips_to_publish = [payslip for payslip in payslips if payslip.lifecycle_status == "reviewed"
                            and (payslip_codes is None or payslip.payslip_code in payslip_codes)]
+    if payslip_codes is not None and {payslip.payslip_code for payslip in payslips_to_publish} != set(payslip_codes):
+        raise HTTPException(status_code=409, detail="Select only approved current payslips from this payroll run")
     if not payslips_to_publish:
         raise HTTPException(status_code=409, detail="No reviewed payslips are available for publication")
     for payslip in payslips_to_publish:
@@ -82,6 +84,13 @@ def apply_payroll_run_publication(db, *, payroll_run, payroll_admin, payslip_cod
         payslip.published_at = published_at
         payslip.updated_by = payroll_admin.user_id
         payslip.updated_at = published_at
+        record_payroll_event(
+            db, actor_user_id=payroll_admin.user_id, action="payslip_published",
+            payroll_run_code=payroll_run.payroll_run_code, payslip_code=payslip.payslip_code,
+            employee_user_id=payslip.job_code, details={
+                "pay_period": payslip.pay_period, "version": payslip.version,
+            },
+        )
     if not was_published:
         has_unresolved_payslip = any(payslip.lifecycle_status != "published" for payslip in payslips)
         payroll_run.lifecycle_status = "partially_published" if has_unresolved_payslip else "published"

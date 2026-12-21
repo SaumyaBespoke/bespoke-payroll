@@ -1,6 +1,5 @@
 import "server-only";
 
-export const sessionCookie = "payroll_session";
 export function backendUrl(path: string) {
   return new URL(
     "/api/1.0/" + path,

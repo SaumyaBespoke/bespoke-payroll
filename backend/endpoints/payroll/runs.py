@@ -3,15 +3,18 @@
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import security
 from database import get_db
 from models.payroll.audit import nc_payroll_audit_event
+from models.employeeDetails import nc_EmployeeDetails
+from models.user import nc_user
 from models.payroll.runs import nc_payroll_run
 from models.payroll.payslips import nc_payslip
 from schemas.payroll.runs import (
@@ -150,54 +153,88 @@ def getPayrollRunSummary(payroll_run_code: UUID = Query(...), current_user: dict
     )
 
 
+# Directory sync and sensitive profile access have their own audit views.
+DIRECTORY_ACTIONS = ("employee_directory_linked", "employee_directory_updated", "employee_deactivated")
+SECURITY_ACTIONS = ("employee_profile_viewed", "employee_identifiers_viewed", "staff_signed_in", "payslip_pdf_viewed", "payslip_pdf_downloaded")
+
+
 @router.get("/getPayrollAuditEvents", response_model=PayrollAuditEventListResponse)
 def getPayrollAuditEvents(
     current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
     payroll_run_code: UUID | None = Query(default=None), payslip_code: UUID | None = Query(default=None),
     date_from: date | None = Query(default=None), date_to: date | None = Query(default=None),
+    category: Literal["all", "payroll", "directory", "security"] = "all",
+    search: str | None = Query(default=None, max_length=100),
+    action: str | None = Query(default=None, max_length=80),
     offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=100),
 ):
-    """Let Payroll Admin review a deliberately scoped slice of audit history."""
+    """Read audit history, filtering before pagination and including related names."""
     require_payslip_workflow_operator(current_user, db)
-
     has_date_range = date_from is not None or date_to is not None
     if (date_from is None) != (date_to is None):
-        raise HTTPException(
-            status_code=422,
-            detail="Provide both date_from and date_to when filtering audit events by date",
-        )
+        raise HTTPException(422, "Provide both date_from and date_to when filtering audit events by date")
     if not payroll_run_code and not payslip_code and not has_date_range:
-        raise HTTPException(
-            status_code=422,
-            detail="Provide payroll_run_code, payslip_code, or a date range to view payroll audit events",
-        )
-    if date_from and date_to:
-        if date_from > date_to:
-            raise HTTPException(status_code=422, detail="date_from must not be after date_to")
+        raise HTTPException(422, "Provide payroll_run_code, payslip_code, or a date range to view payroll audit events")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "date_from must not be after date_to")
 
-    query = db.query(nc_payroll_audit_event)
+    event = nc_payroll_audit_event
+    employee_id = func.coalesce(event.employee_user_id, nc_payslip.job_code)
+    pay_period = func.coalesce(nc_payroll_run.pay_period, nc_payslip.pay_period, event.details["pay_period"].as_string())
+    actor_name = func.concat_ws(" ", nc_user.firstName, nc_user.lastName)
+    employee_name = func.concat_ws(" ", nc_EmployeeDetails.first_name, nc_EmployeeDetails.middle_name, nc_EmployeeDetails.last_name)
+    query = (
+        db.query(event, nc_user, nc_EmployeeDetails, pay_period, nc_payslip.version)
+        .outerjoin(nc_user, nc_user.user_id == event.actor_user_id)
+        .outerjoin(nc_payslip, nc_payslip.payslip_code == event.payslip_code)
+        .outerjoin(nc_payroll_run, nc_payroll_run.payroll_run_code == event.payroll_run_code)
+        .outerjoin(nc_EmployeeDetails, nc_EmployeeDetails.user_id == employee_id)
+    )
     if payroll_run_code:
-        query = query.filter(nc_payroll_audit_event.payroll_run_code == payroll_run_code)
+        query = query.filter(event.payroll_run_code == payroll_run_code)
     if payslip_code:
-        query = query.filter(nc_payroll_audit_event.payslip_code == payslip_code)
+        query = query.filter(event.payslip_code == payslip_code)
     if date_from and date_to:
         start = datetime.combine(date_from, time.min, tzinfo=timezone.utc)
         end = datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=timezone.utc)
-        query = query.filter(
-            nc_payroll_audit_event.created_at >= start,
-            nc_payroll_audit_event.created_at < end,
-        )
+        query = query.filter(event.created_at >= start, event.created_at < end)
+    if category == "payroll":
+        query = query.filter(event.action.notin_(DIRECTORY_ACTIONS + SECURITY_ACTIONS))
+    elif category == "directory":
+        query = query.filter(event.action.in_(DIRECTORY_ACTIONS))
+    elif category == "security":
+        query = query.filter(event.action.in_(SECURITY_ACTIONS))
+    if search and search.strip():
+        value = search.strip()
+        query = query.filter(or_(
+            actor_name.icontains(value, autoescape=True),
+            nc_user.emailID.icontains(value, autoescape=True),
+            employee_name.icontains(value, autoescape=True),
+            nc_EmployeeDetails.employee_code.icontains(value, autoescape=True),
+            func.replace(event.action, "_", " ").icontains(value, autoescape=True),
+            pay_period.icontains(value, autoescape=True),
+            event.details["tax_year"].as_string().icontains(value, autoescape=True),
+        ))
+    actions = [row[0] for row in query.with_entities(event.action).distinct().order_by(event.action).all()]
+    if action:
+        query = query.filter(event.action == action)
     total = query.count()
-    events = query.order_by(nc_payroll_audit_event.created_at.desc()).offset(offset).limit(limit).all()
+    rows = query.order_by(event.created_at.desc(), event.audit_event_code.desc()).offset(offset).limit(limit).all()
     return PayrollAuditEventListResponse(
         status="success", message="Payroll audit events fetched successfully", total=total, offset=offset, limit=limit,
+        available_actions=actions,
         audit_events=[PayrollAuditEventItem(
-            audit_event_code=str(event.audit_event_code), action=event.action,
-            payroll_run_code=str(event.payroll_run_code) if event.payroll_run_code else None,
-            payslip_code=str(event.payslip_code) if event.payslip_code else None,
-            employee_user_id=str(event.employee_user_id) if event.employee_user_id else None,
-            details=event.details or {}, created_at=event.created_at,
-        ) for event in events],
+            audit_event_code=str(record.audit_event_code), action=record.action,
+            payroll_run_code=str(record.payroll_run_code) if record.payroll_run_code else None,
+            payslip_code=str(record.payslip_code) if record.payslip_code else None,
+            employee_user_id=str(employee.user_id) if employee else None,
+            actor_user_id=str(record.actor_user_id),
+            actor_name=(" ".join(filter(None, (actor.firstName, actor.lastName))) or actor.emailID) if actor else None,
+            employee_name=employee.full_name if employee else None,
+            employee_code=employee.employee_code if employee else None,
+            pay_period=period, payslip_version=version,
+            details=record.details or {}, created_at=record.created_at,
+        ) for record, actor, employee, period, version in rows],
     )
 
 
@@ -232,6 +269,6 @@ def publishPayrollRun(
     payroll_run = _locked_payroll_run(db, publish_request.payroll_run_code)
     if payroll_run.lifecycle_status not in ("preparing", "partially_published", "published"):
         raise HTTPException(status_code=409, detail="This payroll run cannot publish reviewed payslips")
-    payslips, published_at = publish_payroll_run(db, payroll_run=payroll_run, payroll_admin=payroll_admin)
+    payslips, published_at = publish_payroll_run(db, payroll_run=payroll_run, payroll_admin=payroll_admin, payslip_codes=publish_request.payslip_codes)
     message = "Payroll run published successfully" if payroll_run.lifecycle_status == "published" else "Reviewed payslips published; payroll run remains open"
     return PublishPayrollRunResponse(status="success", message=message, payroll_run_code=str(payroll_run.payroll_run_code), lifecycle_status=payroll_run.lifecycle_status, published_payslip_count=len(payslips), published_at=published_at)

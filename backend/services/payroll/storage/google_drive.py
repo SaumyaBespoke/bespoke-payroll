@@ -2,7 +2,7 @@
 
 Folder layout under the configured root folder id:
 
-    {year}/{employee_code}/PAYSLIP_{employee_code}_{pay_period}_v{version}.pdf
+    {year}/{employee_code}/PAYSLIP_{employee_code}_{pay_period}_v{version}_{payslip_code}.pdf
 
 Files stay private to the service account / shared drive. No public ACLs.
 """
@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import io
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
+
+from google.auth.exceptions import TransportError
 
 from services.payroll.storage import config as storage_config
 from services.payroll.storage.config import drive_credentials_path, drive_folder_id
@@ -61,7 +63,16 @@ class GoogleDrivePayslipDocumentStore:
         employee_code: str,
         pay_period: str,
         version: int,
+        payslip_code: str | None = None,
     ) -> StoredPayslipDocument:
+        filename = payslip_filename(employee_code, pay_period, version, payslip_code=payslip_code)
+        return self.upload_pdf(local_path, key=f"{year}/{employee_code}/{filename}")
+
+    def upload_pdf(self, local_path: str | Path, *, key: str) -> StoredPayslipDocument:
+        """Store a private PDF under a relative path in the configured Shared Drive."""
+        document_key = PurePosixPath(key)
+        if document_key.is_absolute() or ".." in document_key.parts or document_key.suffix.lower() != ".pdf":
+            raise PayslipDocumentStorageError("Invalid payroll document storage path")
         path = Path(local_path)
         if not path.is_absolute():
             path = storage_config.PROJECT_ROOT / path
@@ -76,13 +87,13 @@ class GoogleDrivePayslipDocumentStore:
         if not content.startswith(b"%PDF-"):
             raise PayslipDocumentStorageError("Generated payslip PDF is unavailable")
 
-        filename = payslip_filename(employee_code, pay_period, version)
-        year_folder = self._ensure_child_folder(self.root_folder_id, year)
-        employee_folder = self._ensure_child_folder(year_folder, str(employee_code))
+        parent = self.root_folder_id
+        for folder in document_key.parts[:-1]:
+            parent = self._ensure_child_folder(parent, folder)
         try:
             file_id = self.gateway.create_version_pdf(
-                parent_id=employee_folder,
-                filename=filename,
+                parent_id=parent,
+                filename=document_key.name,
                 content=content,
             )
         except PayslipDocumentStorageError:
@@ -94,7 +105,10 @@ class GoogleDrivePayslipDocumentStore:
             provider=PROVIDER_GOOGLE_DRIVE,
             drive_file_id=file_id,
         )
-        if not self.exists(stored):
+        try:
+            if not self.exists(stored):
+                raise PayslipDocumentStorageError("Payroll PDF could not be verified after upload")
+        except Exception:
             try:
                 self.delete(stored)
             except Exception:
@@ -103,7 +117,7 @@ class GoogleDrivePayslipDocumentStore:
                     (file_id or "")[:64],
                     exc_info=False,
                 )
-            raise PayslipDocumentStorageError("Payslip PDF could not be verified after upload")
+            raise
         return stored
 
     def exists(self, stored: StoredPayslipDocument) -> bool:
@@ -166,6 +180,8 @@ def drive_gateway_from_environment():
     credentials_path = drive_credentials_path()
     folder_id = drive_folder_id()
     try:
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp
         from google.oauth2 import service_account
         from googleapiclient.discovery import build
     except ImportError as exc:
@@ -176,7 +192,8 @@ def drive_gateway_from_environment():
         credentials_path,
         scopes=[_WRITE_SCOPE],
     )
-    client = build("drive", "v3", credentials=credentials, cache_discovery=False)
+    transport = AuthorizedHttp(credentials, http=httplib2.Http(timeout=20))
+    client = build("drive", "v3", http=transport, cache_discovery=False)
     return GoogleDrivePayslipGateway(client, folder_id)
 
 
@@ -187,6 +204,38 @@ class GoogleDrivePayslipGateway:
         self._client = client
         self.root_folder_id = root_folder_id
 
+    def _execute_read(self, request):
+        """Retry a transient connection failure on a read-only Drive request."""
+        try:
+            return request.execute()
+        except (TimeoutError, ConnectionError, TransportError):
+            return request.execute()
+
+    def list_children(self, parent_id: str):
+        """List all active folders and documents directly below a payroll folder."""
+        token = None
+        while True:
+            response = self._execute_read(self._client.files().list(
+                q=f"'{parent_id}' in parents and trashed = false",
+                fields="nextPageToken,files(id,name,mimeType)", pageSize=1000,
+                pageToken=token, supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ))
+            yield from response.get("files", [])
+            token = response.get("nextPageToken")
+            if not token:
+                return
+
+    @staticmethod
+    def _storage_error(error: Exception, fallback: str) -> PayslipDocumentStorageError:
+        if isinstance(error, (TimeoutError, ConnectionError, TransportError)):
+            return PayslipDocumentStorageError("Google Drive connection unavailable. Please retry when Drive is reachable.")
+        status = getattr(getattr(error, "resp", None), "status", None)
+        if status in (401, 403):
+            return PayslipDocumentStorageError("Google Drive denied access. Check the configured service account and folder permissions.")
+        if status == 404:
+            return PayslipDocumentStorageError("Google Drive folder or file is unavailable. Check the configured storage folder.")
+        return PayslipDocumentStorageError(fallback)
+
     def find_child_folder(self, parent_id: str, name: str) -> Optional[str]:
         safe_name = name.replace("'", "\\'")
         query = (
@@ -194,7 +243,7 @@ class GoogleDrivePayslipGateway:
             f"and mimeType = '{_FOLDER_MIME}' and trashed = false"
         )
         try:
-            response = (
+            response = self._execute_read(
                 self._client.files()
                 .list(
                     q=query,
@@ -203,12 +252,9 @@ class GoogleDrivePayslipGateway:
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                 )
-                .execute()
             )
         except Exception as exc:
-            raise PayslipDocumentStorageError(
-                "Payslip PDF storage is temporarily unavailable"
-            ) from exc
+            raise self._storage_error(exc, "Payslip PDF storage is temporarily unavailable") from exc
         files = response.get("files") or []
         if not files:
             return None
@@ -230,9 +276,7 @@ class GoogleDrivePayslipGateway:
                 .execute()
             )
         except Exception as exc:
-            raise PayslipDocumentStorageError(
-                "Payslip PDF storage is temporarily unavailable"
-            ) from exc
+            raise self._storage_error(exc, "Payslip PDF storage is temporarily unavailable") from exc
         folder_id = created.get("id")
         if not folder_id:
             raise PayslipDocumentStorageError("Payslip PDF storage is temporarily unavailable")
@@ -245,7 +289,7 @@ class GoogleDrivePayslipGateway:
             f"and mimeType = '{_PDF_MIME}' and trashed = false"
         )
         try:
-            response = (
+            response = self._execute_read(
                 self._client.files()
                 .list(
                     q=query,
@@ -255,12 +299,9 @@ class GoogleDrivePayslipGateway:
                     includeItemsFromAllDrives=True,
                     orderBy="createdTime asc",
                 )
-                .execute()
             )
         except Exception as exc:
-            raise PayslipDocumentStorageError(
-                "Payslip PDF storage is temporarily unavailable"
-            ) from exc
+            raise self._storage_error(exc, "Payslip PDF storage is temporarily unavailable") from exc
         files = response.get("files") or []
         if not files:
             return None
@@ -292,7 +333,7 @@ class GoogleDrivePayslipGateway:
                 .execute()
             )
         except Exception as exc:
-            raise PayslipDocumentStorageError("Payslip PDF could not be stored") from exc
+            raise self._storage_error(exc, "Payslip PDF could not be stored") from exc
         file_id = created.get("id")
         if not file_id:
             raise PayslipDocumentStorageError("Payslip PDF could not be stored")
@@ -300,19 +341,16 @@ class GoogleDrivePayslipGateway:
 
     def file_exists(self, file_id: str) -> bool:
         try:
-            metadata = (
+            metadata = self._execute_read(
                 self._client.files()
                 .get(
                     fileId=file_id,
                     fields="id, mimeType, trashed",
                     supportsAllDrives=True,
                 )
-                .execute()
             )
         except Exception as exc:
-            raise PayslipDocumentStorageError(
-                "Payslip PDF storage is temporarily unavailable"
-            ) from exc
+            raise self._storage_error(exc, "Payslip PDF storage is temporarily unavailable") from exc
         if metadata.get("trashed") is True:
             return False
         return (metadata.get("mimeType") or "") == _PDF_MIME

@@ -83,6 +83,8 @@ class SaveEmployeeTaxProfileRequest(BaseModel):
     tax_regime: Literal["new", "old"] = "new"
     employment_start_date: date | None = None
     employment_end_date: date | None = None
+    tax_applicable: bool | None = None
+    exemption_reason: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
     def validate_employment_dates(self):

@@ -1,107 +1,108 @@
-import Script from "next/script";
-import { useRef, useState } from "react";
+import { signIn } from "next-auth/react";
+import { useState } from "react";
 import { Wallet, ShieldCheck } from "lucide-react";
-import { Notice } from "./ui";
+import { Button, Field, Notice } from "./ui";
 
-type Google = {
-  accounts: {
-    id: {
-      initialize: (options: {
-        client_id: string;
-        callback: (value: { credential: string }) => void;
-      }) => void;
-      renderButton: (
-        element: HTMLElement,
-        options: Record<string, string>,
-      ) => void;
-    };
-  };
-};
-export function Login({ onLogin }: { onLogin: () => void }) {
-  const element = useRef<HTMLDivElement>(null);
-  const [error, setError] = useState("");
+export function Login({
+  configured,
+  googleConfigured,
+  initialError = false,
+}: {
+  configured: boolean;
+  googleConfigured: boolean;
+  initialError?: boolean;
+}) {
+  const [error, setError] = useState(() =>
+    initialError
+      ? "Sign-in was refused. Check that your work account is registered in Payroll."
+      : "",
+  );
   const [busy, setBusy] = useState(false);
-  const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
-  function init() {
-    const google = (window as Window & { google?: Google }).google;
-    if (!google || !element.current || !clientId) return;
-    google.accounts.id.initialize({
-      client_id: clientId,
-      callback: async (value) => {
-        setBusy(true);
-        setError("");
-        try {
-          const res = await fetch("/api/session", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id_token: value.credential }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.detail || "Sign-in failed");
-          onLogin();
-        } catch (e) {
-          setError(e instanceof Error ? e.message : "Sign-in failed");
-        } finally {
-          setBusy(false);
-        }
-      },
-    });
-    google.accounts.id.renderButton(element.current, {
-      theme: "outline",
-      size: "large",
-      text: "signin_with",
-      shape: "rectangular",
-    });
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  async function signInWithPassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const result = await signIn("credentials", { email, password, redirect: false, callbackUrl: "/" });
+      if (result?.ok && !result.error) {
+        window.location.assign("/");
+        return;
+      }
+      setError(result?.error === "TooManyAttempts"
+        ? "Too many sign-in attempts. Please try again later."
+        : result?.error === "CredentialsSignin"
+          ? "Invalid email or password."
+          : "Sign-in is temporarily unavailable. Please try again later.");
+    } catch {
+      setError("Sign-in is temporarily unavailable.");
+    } finally {
+      setPassword("");
+      setBusy(false);
+    }
+  }
+  async function startSignIn() {
+    setBusy(true);
+    setError("");
+    try {
+      await signIn("google", { callbackUrl: "/" });
+    } catch {
+      setError("Unable to start Google sign-in. Please try again.");
+      setBusy(false);
+    }
   }
   return (
-    <main className="grid min-h-screen lg:grid-cols-2">
-      <section className="hidden flex-col justify-between bg-ink p-14 text-white lg:flex">
-        <div className="flex items-center gap-3 text-xl font-bold">
-          <Wallet size={28} /> Bespoke Payroll
+    <main className="grid min-h-screen place-items-center bg-sidebar p-6">
+      <div className="w-full max-w-md">
+        <div className="mb-7 flex items-center justify-center gap-3">
+          <span className="grid size-11 place-items-center rounded-xl bg-brand text-white">
+            <Wallet size={23} />
+          </span>
+          <span className="text-lg font-semibold tracking-tight text-white">
+            Bespoke Payroll
+          </span>
         </div>
-        <div>
-          <h1 className="max-w-md text-5xl leading-tight font-semibold tracking-tight">
-            Payroll, organized around your team.
-          </h1>
-          <p className="mt-6 max-w-sm text-lg text-white/70">
-            Manage compensation, review monthly payroll and publish secure
-            employee payslips.
+        <section className="rounded-2xl border border-line bg-surface p-7 shadow-sm sm:p-9">
+          <h1 className="text-2xl font-semibold tracking-tight">Sign in</h1>
+          <p className="mt-2 mb-7 text-sm text-muted">
+            Sign in with your authorized payroll account.
           </p>
-        </div>
-        <div className="flex items-center gap-2 text-sm text-white/70">
-          <ShieldCheck size={19} /> Restricted to authorized Payroll staff
-        </div>
-      </section>
-      <section className="flex items-center justify-center p-8">
-        <div className="w-full max-w-sm">
-          <div className="mb-9 flex items-center gap-3 lg:hidden">
-            <Wallet className="text-brand" /> <strong>Bespoke Payroll</strong>
-          </div>
-          <h2 className="text-3xl font-bold tracking-tight">Welcome back</h2>
-          <p className="mt-3 mb-8 text-muted">
-            Sign in with your company Google account.
-          </p>
-          {clientId ? (
+          {configured ? (
             <>
-              <Script
-                src="https://accounts.google.com/gsi/client"
-                onReady={init}
-              />
-              <div ref={element} />
+              <form className="space-y-4" onSubmit={signInWithPassword}>
+                <Field label="Work email" type="email" autoComplete="username" required
+                  value={email} onChange={(e) => setEmail(e.target.value)} />
+                <Field label="Password" type="password" autoComplete="current-password" required
+                  value={password} onChange={(e) => setPassword(e.target.value)} />
+                <Button className="w-full" type="submit" disabled={busy}>
+                  {busy ? "Signing in..." : "Sign in"}
+                </Button>
+              </form>
+              {googleConfigured && (
+                <>
+                  <div className="my-5 flex items-center gap-3 text-xs text-muted">
+                    <span className="h-px flex-1 bg-line" /> or <span className="h-px flex-1 bg-line" />
+                  </div>
+                  <Button className="w-full" variant="secondary" disabled={busy} onClick={startSignIn}>
+                    Sign in with Google
+                  </Button>
+                </>
+              )}
             </>
           ) : (
-            <Notice error>
-              Google sign-in requires a configured Payroll OAuth client ID.
-            </Notice>
+            <Notice error>Payroll authentication is not configured.</Notice>
           )}
-          {busy && <p className="mt-4 text-sm text-muted">Signing in…</p>}
           {error && (
             <div className="mt-4">
               <Notice error>{error}</Notice>
             </div>
           )}
-        </div>
-      </section>
+        </section>
+        <p className="mt-5 flex items-center justify-center gap-2 text-xs text-sidebar-muted">
+          <ShieldCheck size={15} /> Authorized Payroll staff only
+        </p>
+      </div>
     </main>
   );
 }

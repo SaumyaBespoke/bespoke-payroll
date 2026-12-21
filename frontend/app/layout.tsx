@@ -9,7 +9,7 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en">
+    <html lang="en" className="[scrollbar-gutter:stable]">
       <body className="min-h-screen bg-canvas font-sans text-ink antialiased">
         {children}
       </body>

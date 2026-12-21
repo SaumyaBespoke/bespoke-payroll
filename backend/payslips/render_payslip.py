@@ -27,7 +27,7 @@ def _as_decimal(value: Any) -> Decimal:
         raise ValueError("Payslip snapshot contains an invalid monetary amount") from exc
 
 
-def money(amount: Decimal | int | str | None, currency_symbol: str = "â‚¹") -> str:
+def money(amount: Decimal | int | str | None, currency_symbol: str = "₹") -> str:
     return f"{currency_symbol}{_as_decimal(amount):,.2f}"
 
 

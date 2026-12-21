@@ -2,15 +2,28 @@ export type Employee = {
   employee_id: string;
   employee_code: string;
   full_name: string;
+  work_email?: string | null;
+  bank_name?: string | null;
+  account_number?: string | null;
+  pan_number?: string | null;
+  uan_number?: string | null;
   designation: string | null;
   department: string | null;
   work_location: string | null;
   active: boolean;
 };
-export type DirectoryEmployee = {
+export type PayrollReadiness = {
+  employee_id: string;
   employee_code: string;
-  employee_name: string;
-  work_email?: string;
+  full_name: string;
+  status: string;
+  reason: string | null;
+};
+export type PayrollReadinessResponse = {
+  pay_period: string;
+  employees: PayrollReadiness[];
+  ready_count: number;
+  can_generate: boolean;
 };
 export type Run = {
   payroll_run_code: string;
@@ -28,7 +41,13 @@ export type Slip = {
   version: number;
   lifecycle_status: string;
   net_pay: string | null;
+  gross_earnings?: string | null;
+  total_deductions?: string | null;
   rejection_reason?: string;
+  delivery_status?: string | null;
+  delivery_attempts?: number | null;
+  delivery_error?: string | null;
+  can_view_pdf?: boolean;
 };
 export type Schedule = {
   enabled: boolean;
@@ -43,9 +62,8 @@ export type Schedule = {
 };
 export type OptionalItem = {
   label: string;
-  kind: "earning" | "deduction" | "reimbursement" | "display";
-  amount?: string | null;
-  value?: string | null;
+  kind: "earning" | "deduction";
+  amount: string;
 };
 export type Snapshot = {
   runs: Run[];
@@ -53,6 +71,8 @@ export type Snapshot = {
   counts: Record<string, number>;
   eligible_employee_count: number;
   missing_employee_count: number;
+  not_generated_count: number;
+  published_employee_count: number;
   expected_employee_count: number;
   activity: { action: string; created_at: string; actor_name?: string }[];
 };
@@ -61,6 +81,14 @@ export type AuditEvent = {
   action: string;
   created_at: string;
   employee_user_id?: string;
+  payroll_run_code?: string;
+  payslip_code?: string;
+  actor_user_id?: string;
+  actor_name?: string;
+  employee_name?: string;
+  employee_code?: string;
+  pay_period?: string;
+  payslip_version?: number;
   details: Record<string, unknown>;
 };
 export type TaxResult = {

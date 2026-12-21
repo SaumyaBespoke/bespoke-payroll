@@ -20,6 +20,10 @@ class AdminPayslipListItem(BaseModel):
     rejected_at: Optional[datetime] = None
     rejection_reason: Optional[str] = None
     published_at: Optional[datetime] = None
+    delivery_status: Optional[str] = None
+    delivery_attempts: Optional[int] = None
+    delivery_error: Optional[str] = None
+    can_view_pdf: bool = False
     # Real figures for unpublished payslips under review; masked once published.
     gross_earnings: Optional[str] = None
     total_deductions: Optional[str] = None
@@ -40,6 +44,8 @@ class AdminPayslipListResponse(BaseModel):
     rejected_count: int
     published_count: int
     payslips: List[AdminPayslipListItem]
+    can_export: bool = False
+    published_export_count: int = 0
 
 class ReviewPayslipRequest(BaseModel):
     """Input accepted when a Payroll Admin completes a draft review."""

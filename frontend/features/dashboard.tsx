@@ -2,14 +2,45 @@ import {
   ArrowRight,
   CalendarDays,
   CheckCircle2,
+  Clock3,
   FileText,
   Users,
+  ArrowUpRight,
+  AlertCircle,
 } from "lucide-react";
-import { Card, Heading, Badge, Button, Empty, Notice } from "../components/ui";
+import {
+  Card,
+  Heading,
+  Badge,
+  Button,
+  Empty,
+  Notice,
+  Table,
+  td,
+} from "../components/ui";
 import type { Section } from "../components/shell";
-import { request, label } from "../lib/api";
+import { request, label, month, query } from "../lib/api";
 import { useQuery } from "../lib/hooks";
 import type { Snapshot, Schedule } from "../lib/types";
+
+function monthLabel(value: string) {
+  const date = new Date(value + "-01T12:00:00");
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat("en-IN", {
+        month: "long",
+        year: "numeric",
+      }).format(date);
+}
+function dateLabel(value: string | null | undefined) {
+  return value
+    ? new Date(value + "T12:00:00").toLocaleDateString("en-IN", {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      })
+    : "Not scheduled";
+}
 
 export function Dashboard({
   navigate,
@@ -17,150 +48,280 @@ export function Dashboard({
   navigate: (section: Section, run?: string) => void;
 }) {
   const { data, loading, error } = useQuery(
-    () => request<Snapshot>("orchestration/payroll"),
+    async () => {
+      const snapshot = await request<Snapshot>("orchestration/payroll");
+      const preferred = snapshot.runs.find((run) => run.pay_period <= month());
+      return preferred &&
+        snapshot.run?.payroll_run_code !== preferred.payroll_run_code
+        ? request<Snapshot>(
+            "orchestration/payroll?" +
+              query({ payroll_run_code: preferred.payroll_run_code }),
+          )
+        : snapshot;
+    },
     [],
+    "dashboard",
   );
-  const schedule = useQuery(() => request<Schedule>("payroll/schedule"), []);
+  const schedule = useQuery(
+    () => request<Schedule>("payroll/schedule"),
+    [],
+    "schedule",
+  );
   const current = data?.run;
+  const counts = data?.counts ?? {};
   const metrics = [
     {
-      label: "Registered employees",
+      label: "Employees",
       value: data?.eligible_employee_count,
       icon: Users,
+      section: "employees" as const,
     },
     {
-      label: "Drafts awaiting review",
-      value: data?.counts.draft,
+      label: "Drafts",
+      value: data ? (counts.draft ?? 0) : undefined,
       icon: FileText,
+      section: "runs" as const,
     },
     {
-      label: "Published this run",
-      value: data?.counts.published,
+      label: "Reviewed",
+      value: data ? (counts.reviewed ?? 0) : undefined,
       icon: CheckCircle2,
+      section: "runs" as const,
+    },
+    {
+      label: "Published",
+      value: data ? (counts.published ?? 0) : undefined,
+      icon: Clock3,
+      section: "runs" as const,
     },
   ];
+  const published = data?.published_employee_count ?? 0;
+  const expected = data?.expected_employee_count ?? 0;
+  const currentStatus = current?.lifecycle_status === "published" && published < expected
+    ? "partially_published"
+    : current?.lifecycle_status;
   return (
     <>
       <Heading
         title="Payroll overview"
-        description="Manage your monthly payroll from preparation to publication."
+        description="Track monthly runs, approvals and employee payments."
         actions={
           <Button onClick={() => navigate("runs")}>
             <CalendarDays size={17} /> Manage payroll
           </Button>
         }
       />
-      {error && <Notice error>{error}</Notice>}
-      <div className="mb-6 grid gap-4 sm:grid-cols-3">
-        {metrics.map(({ label, value, icon: Icon }) => (
-          <Card key={label}>
-            <div className="mb-4 flex items-center justify-between text-sm text-muted">
-              {label}
-              <Icon size={19} className="text-brand" />
+      {error && (
+        <div className="mb-4">
+          <Notice error>{error}</Notice>
+        </div>
+      )}
+      <div className="mb-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {metrics.map(({ label, value, icon: Icon, section }) => (
+          <button
+            key={label}
+            onClick={() =>
+              navigate(
+                section,
+                section === "runs" ? current?.payroll_run_code : undefined,
+              )
+            }
+            className="group rounded-xl border border-line bg-surface p-5 text-left shadow-sm transition-colors hover:border-brand/45"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="grid size-9 place-items-center rounded-lg bg-brand-soft text-brand">
+                <Icon size={18} strokeWidth={1.8} />
+              </div>
+              <ArrowUpRight
+                size={16}
+                className="text-muted opacity-0 transition-opacity group-hover:opacity-100"
+              />
             </div>
-            <strong className="text-3xl tracking-tight">
-              {loading ? "—" : (value ?? 0)}
-            </strong>
-          </Card>
+            <p className="mt-4 text-sm font-medium text-muted">{label}</p>
+            {loading ? (
+              <div className="mt-2 h-8 w-16 animate-pulse rounded bg-canvas motion-reduce:animate-none" />
+            ) : (
+              <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums">
+                {value ?? 0}
+              </p>
+            )}
+          </button>
         ))}
       </div>
-      <div className="grid gap-6 xl:grid-cols-3">
+      <div className="grid gap-5 xl:grid-cols-3">
         <Card className="xl:col-span-2">
-          <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <div className="text-sm text-muted">Latest payroll run</div>
-              <h2 className="mt-2 text-2xl font-semibold">
-                {current?.pay_period ?? "No payroll run yet"}
+              <p className="text-sm font-medium text-muted">Payroll period</p>
+              <h2 className="mt-1 text-xl font-semibold">
+                {current
+                  ? monthLabel(current.pay_period)
+                  : loading
+                    ? "Loading period..."
+                    : "Start a payroll run"}
               </h2>
             </div>
-            {current && <Badge status={current.lifecycle_status} />}
+            {currentStatus && <Badge status={currentStatus} />}
           </div>
           {current ? (
             <>
-              <div className="mt-7 grid grid-cols-3 gap-3">
-                {["draft", "reviewed", "published"].map((key) => (
-                  <div key={key} className="rounded-lg bg-canvas p-4">
-                    <div className="text-sm capitalize text-muted">{key}</div>
-                    <div className="mt-2 text-xl font-bold">
-                      {data.counts[key] ?? 0}
-                    </div>
-                  </div>
-                ))}
+              <div className="mt-6 flex items-center justify-between gap-4 text-sm">
+                <span className="font-medium">Publication progress</span>
+                <span className="text-muted tabular-nums">
+                  {published} of {expected} employees
+                </span>
               </div>
-              <div className="mt-6">
-                <Button
-                  onClick={() => navigate("runs", current.payroll_run_code)}
-                >
-                  Open payroll run <ArrowRight size={16} />
-                </Button>
+              <progress
+                className="mt-2 block h-2 w-full overflow-hidden rounded-full bg-canvas appearance-none [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-canvas [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-brand [&::-moz-progress-bar]:bg-brand"
+                value={Math.min(published, expected)}
+                max={Math.max(1, expected)}
+              />
+              <div className="mt-5 grid grid-cols-2 gap-4 border-t border-line pt-4 sm:grid-cols-4">
+                <div>
+                  <div className="text-xs text-muted">Not generated</div>
+                  <div className="mt-1 text-lg font-semibold">
+                    {data?.not_generated_count ?? 0}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted">Awaiting review</div>
+                  <div className="mt-1 text-lg font-semibold">
+                    {counts.draft ?? 0}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted">Needs correction</div>
+                  <div className="mt-1 text-lg font-semibold">
+                    {counts.rejected ?? 0}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted">Awaiting publication</div>
+                  <div className="mt-1 text-lg font-semibold">
+                    {counts.reviewed ?? 0}
+                  </div>
+                </div>
               </div>
             </>
           ) : (
-            <div className="mt-6">
-              <Button onClick={() => navigate("runs")}>
-                Generate payroll drafts
-              </Button>
-            </div>
+            <p className="mt-4 text-sm text-muted">
+              Generate draft payslips for a selected month to begin review.
+            </p>
           )}
+          <div className="mt-6">
+            <Button onClick={() => navigate("runs", current?.payroll_run_code)}>
+              {current ? "Open payroll run" : "Generate drafts"}
+              <ArrowRight size={16} />
+            </Button>
+          </div>
         </Card>
         <Card>
-          <div className="mb-4 grid size-10 place-items-center rounded-lg bg-brand-soft text-brand">
-            <CalendarDays size={20} />
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-medium text-muted">Automation</span>
+            {schedule.data && (
+              <Badge status={schedule.data.enabled ? "enabled" : "disabled"} />
+            )}
           </div>
-          <h2 className="text-lg font-semibold">Monthly schedule</h2>
-          <p className="mt-3 text-sm text-muted">
+          <div className="mt-5 flex items-center gap-3">
+            <span className="grid size-10 place-items-center rounded-lg bg-brand-soft text-brand">
+              <CalendarDays size={21} />
+            </span>
+            <h2 className="text-lg font-semibold">Next generation</h2>
+          </div>
+          {schedule.loading ? (
+            <div className="mt-5 h-7 w-32 animate-pulse rounded bg-canvas motion-reduce:animate-none" />
+          ) : (
+            <div className="mt-5 text-xl font-semibold">
+              {dateLabel(schedule.data?.next_date)}
+            </div>
+          )}
+          <p className="mt-2 text-sm text-muted">
             {schedule.data?.enabled
-              ? "Automatic draft generation is enabled."
+              ? `Drafts are generated on day ${schedule.data.day_of_month} each month.`
               : "Automatic draft generation is disabled."}
           </p>
-          <div className="my-5 text-2xl font-semibold">
-            {schedule.data?.next_date ?? "—"}
-          </div>
-          {schedule.error && <Notice error>{schedule.error}</Notice>}
-          <Button variant="secondary" onClick={() => navigate("settings")}>
+          {schedule.error && (
+            <div className="mt-3">
+              <Notice error>{schedule.error}</Notice>
+            </div>
+          )}
+          <Button
+            className="mt-5"
+            variant="secondary"
+            onClick={() => navigate("settings")}
+          >
             Manage schedule
           </Button>
         </Card>
       </div>
-      <Card className="mt-6">
-        <h2 className="mb-4 text-lg font-semibold">Recent payroll runs</h2>
-        {!data?.runs.length ? (
-          <Empty>{loading ? "Loading…" : "No payroll runs available"}</Empty>
-        ) : (
-          data.runs.slice(0, 5).map((run) => (
-            <button
-              key={run.payroll_run_code}
-              onClick={() => navigate("runs", run.payroll_run_code)}
-              className="flex w-full items-center justify-between gap-3 border-b border-line py-4 text-left last:border-0 hover:text-brand"
-            >
-              <span className="flex items-center gap-3">
-                <CalendarDays size={18} className="text-muted" />
-                <span className="font-medium">{run.pay_period}</span>
-              </span>
-              <span className="flex items-center gap-3">
-                <Badge status={run.lifecycle_status} />
-                <ArrowRight size={16} />
-              </span>
-            </button>
-          ))
-        )}
-      </Card>
-      {data?.activity.length ? (
-        <Card className="mt-6">
-          <h2 className="text-lg font-semibold">Recent activity</h2>
-          {data.activity.slice(0, 4).map((item, i) => (
+      <div className="mt-6 grid gap-5 xl:grid-cols-3">
+        <Card className="xl:col-span-2">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold">Recent payroll runs</h2>
+            <Button variant="ghost" onClick={() => navigate("runs")}>
+              View all <ArrowRight size={15} />
+            </Button>
+          </div>
+          <Table headers={["Pay period", "Status", ""]}>
+            {data?.runs.slice(0, 5).map((run) => (
+              <tr key={run.payroll_run_code}>
+                <td className={td}>
+                  <span className="font-medium">
+                    {monthLabel(run.pay_period)}
+                  </span>
+                </td>
+                <td className={td}>
+                  <Badge status={run.payroll_run_code === current?.payroll_run_code && currentStatus ? currentStatus : run.lifecycle_status} />
+                </td>
+                <td className={td}>
+                  <Button
+                    variant="ghost"
+                    onClick={() => navigate("runs", run.payroll_run_code)}
+                  >
+                    Open <ArrowRight size={14} />
+                  </Button>
+                </td>
+              </tr>
+            ))}
+          </Table>
+          {!data?.runs.length && (
+            <Empty>
+              {loading ? "Loading runs..." : "No payroll runs available."}
+            </Empty>
+          )}
+        </Card>
+        <Card>
+          <div className="mb-4 flex items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold">Activity</h2>
+            <Button variant="ghost" onClick={() => navigate("audit")}>
+              History
+            </Button>
+          </div>
+          {data?.activity.slice(0, 4).map((item, i) => (
             <div
-              key={i}
-              className="flex justify-between gap-4 border-b border-line py-3 text-sm last:border-0"
+              key={item.created_at + i}
+              className="flex gap-3 border-b border-line py-3 last:border-0"
             >
-              <span className="capitalize">{label(item.action)}</span>
-              <span className="text-muted">
-                {new Date(item.created_at).toLocaleString()}
+              <span className="mt-1 grid size-7 shrink-0 place-items-center rounded-full bg-canvas text-muted">
+                <AlertCircle size={14} />
               </span>
+              <div>
+                <p className="text-sm font-medium capitalize">
+                  {label(item.action)}
+                </p>
+                <p className="mt-1 text-xs text-muted">
+                  {new Date(item.created_at).toLocaleString("en-IN")}
+                </p>
+              </div>
             </div>
           ))}
+          {!data?.activity.length && (
+            <Empty>
+              {loading ? "Loading activity..." : "No recent activity."}
+            </Empty>
+          )}
         </Card>
-      ) : null}
+      </div>
     </>
   );
 }

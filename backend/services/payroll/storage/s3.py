@@ -63,8 +63,8 @@ class S3PayslipDocumentStore:
         return StoredPayslipDocument(provider=PROVIDER_S3, s3_object_key=key)
 
     def upload_from_path(self, local_path: str | Path, *, year: str, employee_code: str,
-                         pay_period: str, version: int) -> StoredPayslipDocument:
-        filename = payslip_filename(employee_code, pay_period, version)
+                         pay_period: str, version: int, payslip_code: str | None = None) -> StoredPayslipDocument:
+        filename = payslip_filename(employee_code, pay_period, version, payslip_code=payslip_code)
         key = f"payslips/{year}/{employee_code}/{filename}"
         return self.upload_pdf(local_path, key=key)
 
