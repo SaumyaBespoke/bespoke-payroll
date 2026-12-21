@@ -201,7 +201,7 @@ def tax_breakdown(taxable_income: Decimal, policy_rules: dict) -> tuple[Decimal,
     return tuple(value.quantize(MONEY, rounding=ROUND_HALF_UP) for value in (slab_tax, rebate_amount, surcharge, cess, income_tax + surcharge + cess))
 
 
-def calculate_annual_tax_projection(*, tax_year: str, as_of_period: str, compensations, actual_earnings_by_period: dict[str, Decimal], tds_deducted_ytd, other_income, previous_employer_taxable_income, previous_employer_tds, approved_deduction_total, policy_rules: dict, employment_start_date: date | None = None, employment_end_date: date | None = None) -> TaxProjection:
+def calculate_annual_tax_projection(*, tax_year: str, as_of_period: str, compensations, actual_earnings_by_period: dict[str, Decimal], tds_deducted_ytd, policy_rules: dict, employment_start_date: date | None = None, employment_end_date: date | None = None) -> TaxProjection:
     """Project the FY tax using past actuals and future effective salary.
 
     `actual_earnings_by_period` must contain only final, published payroll
@@ -246,10 +246,10 @@ def calculate_annual_tax_projection(*, tax_year: str, as_of_period: str, compens
             # published. This is deliberately included in the TDS split.
             future_projection += amount
         monthly_earnings[period] = amount
-    projected_income = actual_ytd + future_projection + as_money(other_income) + as_money(previous_employer_taxable_income)
-    taxable_income = max(Decimal("0"), projected_income - as_money(approved_deduction_total) - as_money(policy_rules.get("standard_deduction")))
+    projected_income = actual_ytd + future_projection
+    taxable_income = max(Decimal("0"), projected_income - as_money(policy_rules.get("standard_deduction")))
     slab_tax, rebate_amount, surcharge_amount, cess_amount, annual_tax = tax_breakdown(taxable_income, policy_rules)
-    deducted = as_money(tds_deducted_ytd) + as_money(previous_employer_tds)
+    deducted = as_money(tds_deducted_ytd)
     remaining_tds = max(Decimal("0"), annual_tax - deducted)
     # Tax still includes an estimated salary for earlier unpaid months, but
     # their TDS cannot be collected retroactively. Spread remaining TDS only

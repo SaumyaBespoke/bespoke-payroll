@@ -158,14 +158,17 @@ The command updates the database reference after successful upload and skips sta
 ```powershell
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
+Push-Location backend
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+Pop-Location
 ```
 
-The GitHub Actions workflow validates dependencies and Docker Compose configuration. Dedicated Payroll backend regression tests are still needed.
+The GitHub Actions workflow validates dependencies and Docker Compose configuration. The backend regression tests cover full-month and partial-month salary calculations and salary-only tax projection; broader integration coverage remains pending.
 
 Current scope and remaining work:
 
-- Payroll uses a fixed 30-day proration basis. Full-month February currently resolves to 28/29 paid days; the calculation needs correction before relying on it for February payroll. Loss-of-pay days are currently zero. Confirm the organization's proration policy.
-- Annual tax calculations are salary-based. Employee-specific approved deductions, other income, previous employer income and previous employer TDS are currently zero. The annual tax computation statement is an internal Payroll document.
+- Payroll uses a fixed 30-day proration basis. Employees employed throughout the entire month receive 30 paid days, including February. Partial employment months use overlapping calendar days capped at 30. Loss-of-pay days are currently zero.
+- Annual tax calculations use salary earnings, Payroll TDS already deducted and the saved tax policy, including the standard deduction. Employee-specific deductions and other or previous-employer income are outside the current salary-only scope. The annual tax computation statement is an internal Payroll document.
 - The synchronization response currently reports added, updated and total counts. Last successful sync time, separate deactivation/error counts and manual retry of terminal metadata failures remain pending.
 - Admin-selectable payment date in the UI, password reset, failed-login audit records, immediate session revocation and MFA for password sign-in remain pending. Use HTTPS and restrict privileged access outside local development.
 - Published PDFs remain available through the private storage reference. Orphan cleanup is implemented; recovery of a missing previously referenced PDF remains an operational task.

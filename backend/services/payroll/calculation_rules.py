@@ -43,6 +43,8 @@ def payable_days_for_period(
     payable_end = min(period_end, employment_end_date) if employment_end_date else period_end
     if payable_end < payable_start:
         return Decimal("0")
+    if payable_start == period_start and payable_end == period_end:
+        return PAYROLL_DAY_DIVISOR
     calendar_days = Decimal((payable_end - payable_start).days + 1)
     return min(calendar_days, PAYROLL_DAY_DIVISOR)
 

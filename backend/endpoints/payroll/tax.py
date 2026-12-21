@@ -251,16 +251,12 @@ def save_employee_tax_profile(
             tax_applicable=request.tax_applicable if request.tax_applicable is not None else True,
             exemption_reason=(request.exemption_reason or "").strip() or None if request.tax_applicable is False else None,
             residency_status="resident", employment_start_date=request.employment_start_date,
-            employment_end_date=request.employment_end_date, other_income=0,
-            previous_employer_taxable_income=0, previous_employer_tds=0, declarations={},
-            approved_declarations={}, lifecycle_status="approved", approved_by=admin.user_id,
+            employment_end_date=request.employment_end_date,
+            lifecycle_status="approved", approved_by=admin.user_id,
             approved_at=datetime.now(timezone.utc), created_by=admin.user_id,
         )
         db.add(profile)
     else:
-        # This V1 calculation is intentionally salary-only.  Clear values
-        # left by earlier experimental versions so they cannot be mistaken for
-        # supported inputs.
         profile.tax_regime = request.tax_regime
         if request.tax_applicable is not None and profile.tax_applicable != request.tax_applicable:
             profile.tax_applicability_revision += 1
@@ -270,11 +266,6 @@ def save_employee_tax_profile(
         elif "exemption_reason" in request.model_fields_set:
             profile.exemption_reason = (request.exemption_reason or "").strip() or None
         profile.residency_status = "resident"
-        profile.other_income = 0
-        profile.previous_employer_taxable_income = 0
-        profile.previous_employer_tds = 0
-        profile.declarations = {}
-        profile.approved_declarations = {}
         profile.employment_start_date = request.employment_start_date
         profile.employment_end_date = request.employment_end_date
         profile.lifecycle_status = "approved"

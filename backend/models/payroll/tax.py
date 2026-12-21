@@ -59,6 +59,8 @@ class nc_employee_tax_profile(Base):
     residency_status = Column(String(30), nullable=False, default="resident")
     employment_start_date = Column(Date, nullable=True)
     employment_end_date = Column(Date, nullable=True)
+    # Retained for compatibility with existing databases; salary-only tax does
+    # not use these legacy fields.
     other_income = Column(Numeric(14, 2), nullable=False, default=0)
     previous_employer_taxable_income = Column(Numeric(14, 2), nullable=False, default=0)
     previous_employer_tds = Column(Numeric(14, 2), nullable=False, default=0)
