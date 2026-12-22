@@ -1,4 +1,5 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -12,21 +13,20 @@ from endpoints.payroll import (
     orchestration, payslips, runs, settings, tax,
 )
 
-from services.payroll.nucleus_sync import run_publication_sync
-from services.payroll.scheduling import run_scheduler
-from services.payroll.storage.reconciliation import run_document_cleanup
+from background import start_background_tasks
+from payslips.render_payslip import close_pdf_renderer
 
 
 @asynccontextmanager
 async def lifespan(app):
     stop = asyncio.Event()
-    tasks = [asyncio.create_task(run_publication_sync(stop)), asyncio.create_task(run_scheduler(stop)),
-             asyncio.create_task(run_document_cleanup(stop))]
+    tasks = start_background_tasks(stop) if os.getenv("PAYROLL_RUN_BACKGROUND_WORKERS", "true").lower() == "true" else []
     try:
         yield
     finally:
         stop.set()
         await asyncio.gather(*tasks)
+        close_pdf_renderer()
 
 
 app = FastAPI(title="Bespoke Payroll", lifespan=lifespan)

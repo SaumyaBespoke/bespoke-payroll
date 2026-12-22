@@ -16,6 +16,7 @@ from services.payroll.storage import (
     StoredPayslipDocument, configured_provider, get_payslip_document_store,
 )
 from services.payroll.storage.s3 import MissingS3Object
+from services.payroll.document_pipeline import upload_slots
 
 S3_PREFIX = "s3:"
 DRIVE_PREFIX = "gdrive:"
@@ -34,7 +35,8 @@ def store_tax_statement_pdf(*, computation, employee_code: str, local_path: Path
         raise PayslipDocumentStorageError("Invalid annual tax statement storage path")
     filename = f"TAX_STATEMENT_{employee_code}_{computation.tax_year}_v{computation.version}_{uuid4()}.pdf"
     key = f"annual-tax-statements/{computation.tax_year}/{employee_code}/{filename}"
-    stored = store.upload_pdf(local_path, key=key)
+    with upload_slots:
+        stored = store.upload_pdf(local_path, key=key)
     if stored.provider == PROVIDER_S3 and stored.s3_object_key:
         return S3_PREFIX + stored.s3_object_key
     if stored.provider == PROVIDER_GOOGLE_DRIVE and stored.drive_file_id:

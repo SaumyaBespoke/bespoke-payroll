@@ -1,5 +1,6 @@
 """Create draft payslips from effective employee compensation."""
 
+from concurrent.futures import as_completed
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
@@ -25,11 +26,13 @@ from services.payroll.calculation_rules import (
 from services.payroll.audit import record_payroll_event
 from services.payroll.tds import tds_line_filter
 from services.payroll.payslip_documents import (
-    attach_generated_payslip_pdf,
+    assign_stored_payslip_document,
+    generate_and_store_payslip_pdf,
     delete_stored_payslip_document,
 )
 from services.payroll.storage.types import PayslipDocumentStorageError
 from services.payroll.storage.coordination import protect_document_write
+from services.payroll.document_pipeline import executor
 from services.payroll.tax_calculation import tax_year_for_period, tax_year_months
 
 
@@ -317,6 +320,7 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
         return PayrollCalculationResult(generated_payslip_count=0, skipped_employees=skipped_employees)
 
     generated_documents = []
+    document_jobs = []
     try:
         protect_document_write(db)
         for employee, compensation, paid_days in ready_employees:
@@ -389,13 +393,8 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
             payslip.calculation_snapshot = snapshot
             db.add(payslip)
             db.flush()
-            stored = attach_generated_payslip_pdf(
-                payslip,
-                snapshot=snapshot,
-                pay_period=payroll_run.pay_period,
-                employee_code=employee.employee_code,
-            )
-            generated_documents.append(stored)
+            document_jobs.append((payslip, dict(snapshot=snapshot, pay_period=payroll_run.pay_period,
+                employee_code=employee.employee_code, payslip_code=str(payslip.payslip_code), version=payslip.version)))
             if replacement and replacement.lifecycle_status == "published":
                 record_payroll_event(
                     db, actor_user_id=payroll_admin.user_id, action="payslip_correction_draft_created",
@@ -417,6 +416,20 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
                     display_order=index,
                     source=row["source"],
                 ))
+        # Complete all workers before committing or rolling back. Each success is
+        # tracked even if a different document fails, so rollback cleans all uploads.
+        futures = {executor.submit(generate_and_store_payslip_pdf, **job): slip for slip, job in document_jobs}
+        failure = None
+        for future in as_completed(futures):
+            try:
+                stored = future.result()
+                generated_documents.append(stored)
+                assign_stored_payslip_document(futures[future], stored)
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
         added_after_publication = payroll_run.lifecycle_status == "published"
         record_payroll_event(
             db,

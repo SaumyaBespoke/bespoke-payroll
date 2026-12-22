@@ -86,3 +86,5 @@ npx next start
 ```
 
 See the [backend guide](../backend/README.md) for API configuration, migrations and document storage.
+
+The frontend Dockerfile builds Next.js standalone output and starts the packaged production server on port 3001. Runtime configuration is supplied by the deployment platform. See [containerized development](../README.md#containerized-development) for running the frontend with the API and background worker.

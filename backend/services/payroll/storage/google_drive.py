@@ -166,7 +166,14 @@ class GoogleDrivePayslipDocumentStore:
             if existing:
                 self._folder_cache[key] = existing
                 return existing
-            created = self.gateway.create_folder(parent_id, name)
+            # Different upload workers may need the same missing folder. Serialize
+            # discovery/creation across processes, while allowing uploads to overlap.
+            from database import SessionLocal
+            from sqlalchemy import text
+            with SessionLocal.begin() as db:
+                db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:folder, 0))"),
+                           {"folder": f"payroll-drive-folder:{parent_id}:{name}"})
+                created = self.gateway.find_child_folder(parent_id, name) or self.gateway.create_folder(parent_id, name)
         except PayslipDocumentStorageError:
             raise
         except Exception as exc:

@@ -49,6 +49,9 @@ Use [.env.example](.env.example) as the list of backend settings. In particular:
 | `PAYSLIP_STORAGE_PROVIDER` | `local`, `google_drive` or `s3` |
 | `PAYSLIP_STORAGE_ROOT` | Local private storage and PDF rendering directory |
 | `PAYSLIP_CHROME_EXECUTABLE` | Optional Chrome executable for PDF rendering |
+| `PAYROLL_PDF_CONCURRENCY` | Maximum concurrent PDF renders per process (default 4) |
+| `PAYROLL_UPLOAD_CONCURRENCY` | Maximum concurrent cloud uploads per process (default 4) |
+| `PAYROLL_RUN_BACKGROUND_WORKERS` | Enable background tasks in the API process (default true) |
 | `PAYROLL_EMPLOYER_NAME`, `PAYROLL_EMPLOYER_ADDRESS`, `PAYROLL_DEFAULT_LOCATION` | PDF branding and fallback location |
 
 Configure private values through the local environment or deployment platform. Use independent signing and encryption keys and retain the encryption key across deployments.
@@ -128,6 +131,8 @@ Delivery has three persisted statuses: pending, sent and failed. Temporary failu
 
 ## Document storage and recovery
 
+Monthly payroll generation prepares calculation snapshots on the database thread and renders and uploads documents concurrently. A reusable Chromium instance per process opens isolated browser contexts, with bounded rendering and upload concurrency. Annual tax preview and publication use the same renderer. The frontend submits annual publications in groups of four using the existing API. Each monthly batch waits for all in-flight documents before committing or rolling back, and tracks uploaded documents for cleanup if the batch fails.
+
 PostgreSQL stores calculations, version snapshots and private PDF references. Monthly PDFs use `PAYSLIP_<employee_code>_<YYYY-MM>_v<version>_<payslip_code>.pdf` in year and employee-code folders (under the `payslips/` prefix in S3). Annual tax files use `annual-tax-statements/<financial-year>/<employee-code>/TAX_STATEMENT_<employee_code>_<financial-year>_v<version>_<upload-id>.pdf`. Unique storage names allow a failed attempt to be retried while database versions remain consistent. Previous published documents and legacy file references remain readable.
 
 For Drive or S3, successful uploads remove temporary local render files. On a failed database transaction, cleanup checks committed document references before deletion. The backend reconciles local managed PDFs and the configured cloud provider at startup and every five minutes. It protects all referenced documents, including prior published versions and files in progress, and retries cleanup of unreferenced documents when storage becomes reachable. Drive cleanup moves files to trash. Missing and unreadable monthly PDF reports are available at `/api/1.0/listPayslipsMissingDocuments` and `/api/1.0/listPayslipsUnreadableDocuments`.
@@ -177,3 +182,12 @@ $env:PAYROLL_RUN_DB_TESTS = '1'
 ## Deployment configuration
 
 Configure persistent PostgreSQL, private document storage, the Nucleus integration, Google OAuth and the application environment. Install the PDF rendering browser and apply Alembic migrations before starting the backend. Use the hosting platform's host and port with Uvicorn without development reload, and configure HTTPS.
+
+The backend Dockerfile includes Python dependencies and Playwright Chromium. The same image supports two runtime commands.
+
+| Process | Command |
+| --- | --- |
+| API | `python -m uvicorn main:app --host 0.0.0.0 --port 8001` |
+| Worker | `python -m worker` |
+
+Set `PAYROLL_RUN_BACKGROUND_WORKERS=false` for API containers when running the standalone worker. The worker runs the payroll schedule, Nucleus metadata delivery and document cleanup. Both containers use the same PostgreSQL database and document storage configuration. For local filesystem storage, provide a shared persistent volume; for cloud storage, use the configured private bucket or Drive folder.

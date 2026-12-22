@@ -29,6 +29,7 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse, Response
 
 from services.payroll.pdf_generation import delete_generated_payslip, generate_payslip_pdf
+from services.payroll.document_pipeline import upload_slots
 from services.payroll.storage import (
     PROVIDER_GOOGLE_DRIVE,
     PROVIDER_LOCAL,
@@ -135,68 +136,56 @@ def stored_ref_from_payslip(payslip) -> StoredPayslipDocument | None:
     return None
 
 
-def attach_generated_payslip_pdf(
-    payslip,
-    *,
-    snapshot: dict,
-    pay_period: str,
-    employee_code: str | int,
-    store=None,
-) -> StoredPayslipDocument:
-    """Generate a PDF, persist it, verify it, and set locator fields on ``payslip``.
+def attach_generated_payslip_pdf(payslip, *, snapshot: dict, pay_period: str, employee_code: str | int, store=None) -> StoredPayslipDocument:
+    stored = generate_and_store_payslip_pdf(snapshot=snapshot, pay_period=pay_period,
+        employee_code=employee_code, payslip_code=str(payslip.payslip_code), version=payslip.version, store=store)
+    try:
+        assign_stored_payslip_document(payslip, stored)
+    except Exception:
+        delete_stored_payslip_document(stored, store=store or get_payslip_document_store(provider=stored.provider))
+        raise
+    return stored
 
-    Local mode keeps the generated file under ``PAYSLIP_STORAGE_ROOT``.
-    Google Drive mode uploads then deletes the temporary local file.
 
-    If a Drive upload succeeds and a later step fails, the uploaded Drive object
-    is deleted (best-effort) so the caller does not retain an orphaned file
-    without a returned stored reference.
-    """
+def generate_and_store_payslip_pdf(*, snapshot: dict, pay_period: str, employee_code: str | int,
+                                  payslip_code: str, version: int, store=None) -> StoredPayslipDocument:
+    """Render and store a document using plain values, without touching ORM state."""
     document_store = store or get_payslip_document_store()
-    local_path = generate_payslip_pdf(snapshot, pay_period, str(payslip.payslip_code))
-    uploaded: StoredPayslipDocument | None = None
-    local_cleaned = False
+    local_path = generate_payslip_pdf(snapshot, pay_period, payslip_code)
+    uploaded = None
     try:
         if document_store.provider == PROVIDER_LOCAL:
             document_store.verify_local_path(local_path)
-            _assign_local_locator(payslip, local_path)
             return StoredPayslipDocument(provider=PROVIDER_LOCAL, local_path=local_path)
-
-        year = str(pay_period).split("-", 1)[0]
-        uploaded = document_store.upload_from_path(
-            local_path,
-            year=year,
-            employee_code=str(employee_code),
-            pay_period=pay_period,
-            version=payslip.version,
-            # A rolled-back draft gets a different ID on retry, so a leftover
-            # cloud object never blocks the next version-1 generation attempt.
-            payslip_code=str(payslip.payslip_code),
-        )
-        delete_generated_payslip(local_path)
-        local_cleaned = True
-        if uploaded.provider == PROVIDER_S3:
-            if not uploaded.s3_object_key:
-                raise PayslipDocumentStorageError("Payslip PDF could not be stored")
-            payslip.payslip_storage_provider = PROVIDER_S3
-            payslip.payslip_s3_object_key = uploaded.s3_object_key
-            payslip.payslip_drive_file_id = None
-            payslip.payslip_file_path = None
-        else:
-            _assign_drive_locator(payslip, uploaded.drive_file_id)
+        with upload_slots:
+            uploaded = document_store.upload_from_path(local_path, year=pay_period.split("-", 1)[0],
+                employee_code=str(employee_code), pay_period=pay_period, version=version, payslip_code=payslip_code)
+        if uploaded.provider == PROVIDER_S3 and not uploaded.s3_object_key:
+            raise PayslipDocumentStorageError("Payslip PDF could not be stored")
+        if uploaded.provider == PROVIDER_GOOGLE_DRIVE and not uploaded.drive_file_id:
+            raise PayslipDocumentStorageError("Payslip PDF could not be stored")
         return uploaded
     except Exception:
-        if not local_cleaned:
-            try:
-                delete_generated_payslip(local_path)
-            except Exception:
-                logger.warning(
-                    "payslip local temp cleanup failed after storage error",
-                    exc_info=False,
-                )
         if uploaded is not None:
             _best_effort_delete_uploaded(uploaded, store=document_store)
+        if document_store.provider == PROVIDER_LOCAL:
+            delete_generated_payslip(local_path)
         raise
+    finally:
+        if document_store.provider != PROVIDER_LOCAL:
+            delete_generated_payslip(local_path)
+
+
+def assign_stored_payslip_document(payslip, stored: StoredPayslipDocument):
+    if stored.provider == PROVIDER_LOCAL:
+        _assign_local_locator(payslip, stored.local_path)
+    elif stored.provider == PROVIDER_S3:
+        payslip.payslip_storage_provider = PROVIDER_S3
+        payslip.payslip_s3_object_key = stored.s3_object_key
+        payslip.payslip_drive_file_id = None
+        payslip.payslip_file_path = None
+    else:
+        _assign_drive_locator(payslip, stored.drive_file_id)
 
 
 def _best_effort_delete_uploaded(stored: StoredPayslipDocument, *, store=None) -> None:

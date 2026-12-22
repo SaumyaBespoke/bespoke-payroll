@@ -8,6 +8,8 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.async_api import async_playwright
 import asyncio
+import atexit
+from threading import Lock, Thread
 
 
 ROOT = Path(__file__).resolve().parent
@@ -92,55 +94,86 @@ def render_html(context: dict) -> str:
     return render_template("payslip.html", context)
 
 
-def render_pdf(html: str, css_path: Path, out_pdf_path: Path) -> None:
-    """Render a PDF using Playwright with a subprocess-capable Windows event loop."""
+class PdfRenderer:
+    """One reusable Chromium instance with isolated, bounded page rendering."""
 
-    async def _render() -> None:
-        async with async_playwright() as p:
+    def __init__(self):
+        self.loop = asyncio.ProactorEventLoop() if os.name == "nt" else asyncio.new_event_loop()
+        self.thread = Thread(target=self.loop.run_forever, name="payroll-pdf-renderer", daemon=True)
+        self.playwright = None
+        self.browser = None
+        self.browser_lock = asyncio.Lock()
+        self.pages = asyncio.Semaphore(max(1, min(16, int(os.getenv("PAYROLL_PDF_CONCURRENCY", "4")))))
+        self.thread.start()
+
+    async def get_browser(self):
+        async with self.browser_lock:
+            if self.browser is not None and self.browser.is_connected():
+                return self.browser
+            if self.playwright is None:
+                self.playwright = await async_playwright().start()
             chrome_candidates = (
                 os.getenv("PAYSLIP_CHROME_EXECUTABLE"),
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
             )
-            chrome_executable = next(
-                (path for path in chrome_candidates if path and Path(path).is_file()),
-                None,
-            )
-            browser = (
-                await p.chromium.launch(executable_path=chrome_executable)
-                if chrome_executable
-                else await p.chromium.launch()
-            )
+            executable = next((path for path in chrome_candidates if path and Path(path).is_file()), None)
+            self.browser = await self.playwright.chromium.launch(**({"executable_path": executable} if executable else {}))
+            return self.browser
+
+    async def render(self, html, css_path, output_path):
+        async with self.pages:
+            browser = await self.get_browser()
+            context = await browser.new_context()
             try:
-                page = await browser.new_page()
-                await page.set_content(html, wait_until="networkidle")
+                page = await context.new_page()
+                await page.set_content(html, wait_until="load")
                 await page.add_style_tag(path=str(css_path))
                 await page.emulate_media(media="print")
-                out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-                await page.pdf(
-                    path=str(out_pdf_path),
-                    format="A4",
-                    print_background=True,
-                    margin={
-                        "top": "14mm",
-                        "right": "14mm",
-                        "bottom": "14mm",
-                        "left": "14mm",
-                    },
-                )
+                await page.evaluate("document.fonts.ready")
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                await page.pdf(path=str(output_path), format="A4", print_background=True,
+                               margin={"top": "14mm", "right": "14mm", "bottom": "14mm", "left": "14mm"})
             finally:
-                await browser.close()
+                await context.close()
 
-    if os.name == "nt":
-        # AnyIO executes synchronous FastAPI endpoints in worker threads.
-        # Use Proactor explicitly because Windows Selector loops do not
-        # support the subprocess required by Playwright.
-        loop = asyncio.ProactorEventLoop()
+    async def _close(self):
         try:
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(_render())
+            if self.browser is not None:
+                await self.browser.close()
         finally:
-            loop.close()
-            asyncio.set_event_loop(None)
-    else:
-        asyncio.run(_render())
+            if self.playwright is not None:
+                await self.playwright.stop()
+
+    def close(self):
+        try:
+            asyncio.run_coroutine_threadsafe(self._close(), self.loop).result()
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join()
+            self.loop.close()
+
+
+_renderer = None
+_renderer_lock = Lock()
+
+
+def render_pdf(html: str, css_path: Path, out_pdf_path: Path) -> None:
+    """Render through the process-wide browser, including monthly and annual PDFs."""
+    global _renderer
+    with _renderer_lock:
+        if _renderer is None:
+            _renderer = PdfRenderer()
+        renderer = _renderer
+    asyncio.run_coroutine_threadsafe(renderer.render(html, css_path, out_pdf_path), renderer.loop).result()
+
+
+def close_pdf_renderer():
+    global _renderer
+    with _renderer_lock:
+        if _renderer is not None:
+            _renderer.close()
+            _renderer = None
+
+
+atexit.register(close_pdf_renderer)

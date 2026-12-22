@@ -4,6 +4,9 @@ import os
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, Lock
+from concurrent.futures import ThreadPoolExecutor
+from time import sleep
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -20,6 +23,9 @@ import security
 from database import Base, engine
 from endpoints.standalone import staff_logout
 from models.employeeDetails import nc_EmployeeDetails
+from models.compensationDetails import nc_CompensationDetails
+from models.payroll.runs import nc_payroll_run
+from schemas.payroll.runs import CalculatePayrollRunRequest
 from models.payroll.audit import nc_payroll_audit_event
 from models.payroll.nucleus_sync import PayslipNucleusSync
 from models.payroll.payslips import nc_payslip
@@ -29,7 +35,8 @@ from models.user import nc_user
 from services.nucleus import NucleusError
 from services.password_auth import hash_password, verify_password
 from services.password_policy import password_problems
-from services.payroll import document_recovery, employee_sync, nucleus_sync
+from services.payroll import calculation, document_recovery, employee_sync, nucleus_sync, payslip_documents
+from services.payroll.document_pipeline import UPLOAD_CONCURRENCY
 from services.payroll.calculation import resolve_payment_date
 from services.payroll.storage import reconciliation
 from services.payroll.storage.s3 import S3PayslipDocumentStore
@@ -54,6 +61,37 @@ class SecurityAndStorageTests(TestCase):
         salt = b"0123456789abcdef"
         digest = hashlib.pbkdf2_hmac("sha256", b"oldpass8", salt, 600000)
         self.assertTrue(verify_password("oldpass8", f"pbkdf2_sha256$600000${salt.hex()}${digest.hex()}"))
+
+    def test_monthly_and_annual_uploads_share_concurrency_limit(self):
+        lock = Lock()
+        active = 0
+        peak = 0
+
+        def upload(path, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                sleep(0.05)
+                return StoredPayslipDocument("s3", s3_object_key=kwargs.get("key", str(kwargs.get("payslip_code"))))
+            finally:
+                with lock:
+                    active -= 1
+
+        store = Mock(provider="s3", upload_pdf=upload, upload_from_path=upload)
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=8) as pool:
+            path = Path(directory) / "fixture.pdf"
+            path.write_bytes(b"%PDF-1.4\nfixture")
+            statement = Mock(tax_year="2026-27", version=1)
+            with patch.object(payslip_documents, "generate_payslip_pdf", return_value=str(path)),                     patch.object(payslip_documents, "delete_generated_payslip"):
+                jobs = [pool.submit(payslip_documents.generate_and_store_payslip_pdf, snapshot={}, pay_period="2026-12",
+                            employee_code=str(i), payslip_code=str(uuid4()), version=1, store=store) for i in range(4)]
+                jobs += [pool.submit(store_tax_statement_pdf, computation=statement, employee_code=str(i), local_path=path,
+                            store=store) for i in range(4)]
+                self.assertEqual(len([job.result() for job in jobs]), 8)
+        self.assertLessEqual(peak, UPLOAD_CONCURRENCY)
+        self.assertGreaterEqual(peak, min(2, UPLOAD_CONCURRENCY))
 
     def test_s3_upload_download_and_conflict_recovery(self):
         client = Mock()
@@ -226,6 +264,43 @@ class DatabaseReliabilityTests(TestCase):
                 document_recovery.recover_published_payslip(self.db, payslip_code=code, actor=self.admin)
             self.assertEqual(error.exception.status_code, 409)
         self.assertEqual(self.db.get(nc_payslip, code).payslip_drive_file_id, "original-drive-id")
+
+    def test_parallel_monthly_generation_waits_for_all_uploads_before_rollback(self):
+        self.sync(self.employee("1"), self.employee("2"))
+        employees = self.db.scalars(select(nc_EmployeeDetails)).all()
+        for employee in employees:
+            self.db.add(nc_CompensationDetails(tcode=int(employee.employee_code), job_code=employee.job_code,
+                basic_salary=50000, effective_from=date(2026, 4, 1), pf_applicable=False))
+            self.db.add(nc_employee_tax_profile(employee_user_id=employee.user_id, tax_year="2026-27",
+                tax_applicable=False, lifecycle_status="approved", created_by=self.admin.user_id,
+                employment_start_date=date(2026, 4, 1)))
+        run = nc_payroll_run(pay_period="2026-12", created_by=self.admin.user_id)
+        self.db.add(run)
+        self.db.commit()
+        request = CalculatePayrollRunRequest(payroll_run_code=run.payroll_run_code)
+        barrier = Barrier(2, timeout=10)
+        stored = StoredPayslipDocument("s3", s3_object_key="fixture-one.pdf")
+
+        def generate(**job):
+            barrier.wait()
+            if job["employee_code"] == "2":
+                raise PayslipDocumentStorageError("Simulated upload failure")
+            return stored
+
+        with patch.object(calculation, "generate_and_store_payslip_pdf", side_effect=generate),                 patch.object(calculation, "delete_stored_payslip_document") as cleanup:
+            with self.assertRaises(HTTPException) as failure:
+                calculation.calculate_payroll_run(self.db, payroll_run=run, payroll_admin=self.admin, calculation_request=request)
+            self.assertEqual(failure.exception.status_code, 503)
+            cleanup.assert_called_once_with(stored)
+        self.assertEqual(self.db.scalar(select(func.count()).select_from(nc_payslip)), 0)
+
+        def succeed(**job):
+            return StoredPayslipDocument("s3", s3_object_key=f"fixture-{job['employee_code']}.pdf")
+
+        with patch.object(calculation, "generate_and_store_payslip_pdf", side_effect=succeed):
+            result = calculation.calculate_payroll_run(self.db, payroll_run=run, payroll_admin=self.admin, calculation_request=request)
+        self.assertEqual(result.generated_payslip_count, 2)
+        self.assertEqual(self.db.scalar(select(func.count()).select_from(nc_payslip)), 2)
 
     def test_delivery_retry_uses_stable_key_for_timeouts_and_fresh_key_for_rejection(self):
         code = self.create_payslip()

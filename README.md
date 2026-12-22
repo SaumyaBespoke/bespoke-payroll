@@ -25,3 +25,28 @@ Use the provided environment templates to configure the application locally or t
 - [Backend setup, storage, API reference and deployment](backend/README.md)
 - [Frontend setup and workflows](frontend/README.md)
 - [Interactive API documentation](http://127.0.0.1:8001/docs) when the backend is running.
+
+## Containerized development
+
+The base Compose file runs PostgreSQL. The application Compose overlay builds the backend and frontend images and runs the migration, API, background worker and frontend services. The API and worker share the backend image, database and document volume.
+
+After creating the environment files described in the setup guides, run from the repository root.
+
+```powershell
+docker compose -f compose.yaml -f compose.app.yaml build backend frontend
+docker compose -f compose.yaml -f compose.app.yaml up -d --no-build
+docker compose -f compose.yaml -f compose.app.yaml ps
+```
+
+The local app containers use local PDF storage, the Compose PostgreSQL service and the Nucleus backend on the host by default. To select a different container configuration, set the following environment variables in the Compose environment.
+
+| Variable | Purpose |
+| --- | --- |
+| `PAYROLL_CONTAINER_DATABASE_URL` | Explicit PostgreSQL connection URL when necessary (including URL-encoded credentials) |
+| `NUCLEUS_CONTAINER_API_URL` | Nucleus origin reachable from the container |
+| `CONTAINER_PAYSLIP_STORAGE_PROVIDER` | Local, Drive or S3 provider (`local`, `google_drive`, `s3`) |
+| `CONTAINER_BACKEND_PORT` | Host port for the API (default 8001) |
+| `CONTAINER_FRONTEND_PORT` | Host port for the frontend (default 3001) |
+| `CONTAINER_FRONTEND_URL` | Browser-facing frontend origin (default http://localhost:3001) |
+
+The migration service completes before the API and worker start. Local storage supports draft generation and review, and monthly publication to Nucleus requires an accessible private S3 or Google Drive document reference. Production deployments can use the same images with managed PostgreSQL, private S3 storage and runtime environment configuration. Provide the Google Drive credentials via a mounted file if using that provider in containers.

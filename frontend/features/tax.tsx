@@ -143,13 +143,17 @@ function TaxWorkspace({ year, setYear }: { year: string; setYear: (year: string)
     action.run(async () => {
       const completed: string[] = [];
       const errors: string[] = [];
-      for (const row of targets) {
-        try {
-          await request("publishAnnualTax", "POST", { tax_computation_code: row.computation!.tax_computation_code });
-          completed.push(row.employee.employee_id);
-        } catch (error) {
-          errors.push(row.employee.full_name + " — " + (error instanceof Error ? error.message : "Publication failed"));
-        }
+      // Bound simultaneous publication requests; the backend shares Chromium
+      // and limits rendering and storage concurrency across all requests.
+      for (let offset = 0; offset < targets.length; offset += 4) {
+        await Promise.all(targets.slice(offset, offset + 4).map(async row => {
+          try {
+            await request("publishAnnualTax", "POST", { tax_computation_code: row.computation!.tax_computation_code });
+            completed.push(row.employee.employee_id);
+          } catch (error) {
+            errors.push(row.employee.full_name + " — " + (error instanceof Error ? error.message : "Publication failed"));
+          }
+        }));
       }
       setSelected(previous => previous.filter(id => !completed.includes(id)));
       await data.refresh(true);
