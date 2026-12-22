@@ -3,6 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { Button, Field, Notice, Select } from "../components/ui";
 import { request } from "../lib/api";
 import { useAction } from "../lib/hooks";
+import type { Policy } from "../lib/types";
 
 type Slab = { up_to: string; rate: string };
 type Surcharge = { over: string; rate: string; marginal_relief: boolean };
@@ -52,14 +53,68 @@ function taxDefaults(year: string, regime: string) {
 }
 
 
-export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
+/** The next unused version name, for example v1 -> v2. */
+function nextVersion(version: string, used: string[]) {
+  const match = /^(.*?)v(\d+)$/i.exec(version);
+  const base = match ? match[1] : version.slice(0, 24) + " ";
+  let number = match ? Number(match[2]) + 1 : 2;
+  while (used.some((item) => item.toLowerCase() === `${base}v${number}`.toLowerCase())) number++;
+  return `${base}v${number}`;
+}
+const percentText = (rate: string) => String(Number((Number(rate) * 100).toFixed(2)));
+const amountText = (amount: string) => String(Number(amount));
+function savedValues(rules: Policy["rules"]): ReturnType<typeof taxDefaults> {
+  const bands = rules.slabs.filter((slab) => slab.up_to !== null).map((slab) => ({ up_to: amountText(slab.up_to!), rate: percentText(slab.rate) }));
+  return {
+    deduction: amountText(rules.standard_deduction),
+    cess: percentText(rules.cess_rate),
+    slabs: bands.length ? bands : [{ up_to: "", rate: "" }],
+    highestRate: percentText(rules.slabs[rules.slabs.length - 1].rate),
+    rebate: Boolean(rules.rebate),
+    rebateIncome: rules.rebate ? amountText(rules.rebate.income_limit) : "",
+    rebateAmount: rules.rebate ? amountText(rules.rebate.maximum_amount) : "",
+    rebateRelief: rules.rebate?.marginal_relief ?? false,
+    surcharge: rules.surcharge_slabs.map((row) => ({ over: amountText(row.over), rate: percentText(row.rate), marginal_relief: row.marginal_relief })),
+  };
+}
+
+/** Puts saved rules into use. `replaces` is the version in use now, null when there is none, undefined when unknown. */
+export function ActivatePolicy({ code, regime, replaces }: { code: string; regime: string; replaces?: string | null }) {
+  const [confirmed, setConfirmed] = useState(false);
+  const [done, setDone] = useState(false);
+  const action = useAction();
+  if (done) return <Notice>These rules are now in use. Next: approve and publish each person&apos;s updated tax on the Annual tax page.</Notice>;
+  return (
+    <div className="space-y-3 rounded-lg border border-line bg-warning-soft p-4 text-sm">
+      <h3 className="font-semibold text-ink">Start using these rules?</h3>
+      <ul className="list-disc space-y-1 pl-5 text-ink">
+        {replaces && <li>They replace the current {regime} regime rules ({replaces}), which stay on record.</li>}
+        {replaces === undefined && <li>Any {regime} regime rules already in use for that year are replaced, and stay on record.</li>}
+        <li>Tax is worked out again for everyone on the {regime} regime who has a salary saved.</li>
+        <li>Their new payslips can&apos;t be generated until the updated tax is approved and published.</li>
+        <li>Tax statements and payslips already published do not change.</li>
+      </ul>
+      <label className="flex items-center gap-2 font-medium text-ink">
+        <input type="checkbox" className="size-4 accent-brand" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+        I have checked these rules
+      </label>
+      <Button disabled={!confirmed || action.busy} onClick={() => void action.run(async () => {
+        await request("activateTaxPolicy", "POST", { tax_policy_code: code, replace_active_policy: replaces !== null });
+        setDone(true);
+      })}>{action.busy ? "Updating tax..." : "Start using these rules"}</Button>
+      {action.error && <Notice error>{action.error}</Notice>}
+    </div>
+  );
+}
+
+export function TaxPolicyForm({ initialYear, policies, source, onCancel }: { initialYear: string; policies: Policy[]; source?: Policy; onCancel?: () => void }) {
   const [year, setYear] = useState(initialYear);
-  const [initialDefaults] = useState(() => taxDefaults(initialYear, "new"));
+  const [initialDefaults] = useState(() => source ? savedValues(source.rules) : taxDefaults(initialYear, "new"));
   const [defaultsYear, setDefaultsYear] = useState(initialYear);
-  const [regime, setRegime] = useState("new");
-  const [version, setVersion] = useState("");
-  const [from, setFrom] = useState(initialYear.slice(0, 4) + "-04-01");
-  const [to, setTo] = useState("");
+  const [regime, setRegime] = useState(source?.tax_regime ?? "new");
+  const [version, setVersion] = useState(() => source ? nextVersion(source.version, policies.filter((item) => item.tax_regime === source.tax_regime).map((item) => item.version)) : "");
+  const [from, setFrom] = useState(source?.effective_from ?? initialYear.slice(0, 4) + "-04-01");
+  const [to, setTo] = useState(source?.effective_to ?? "");
   const [deduction, setDeduction] = useState(initialDefaults.deduction);
   const [cess, setCess] = useState(initialDefaults.cess);
   const [slabs, setSlabs] = useState<Slab[]>(initialDefaults.slabs);
@@ -70,8 +125,6 @@ export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
   const [rebateRelief, setRebateRelief] = useState(initialDefaults.rebateRelief);
   const [surcharge, setSurcharge] = useState<Surcharge[]>(initialDefaults.surcharge);
   const [draft, setDraft] = useState("");
-  const [replace, setReplace] = useState(false);
-  const [activated, setActivated] = useState(false);
   const action = useAction();
   function loadDefaults(nextYear: string, nextRegime: string) {
     const defaults = taxDefaults(nextYear, nextRegime);
@@ -98,6 +151,36 @@ export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
     setRegime(nextRegime);
     loadDefaults(year, nextRegime);
   }
+  const payload = {
+      tax_year: year,
+      tax_regime: regime,
+      version,
+      effective_from: from,
+      effective_to: to || null,
+      rules: {
+        standard_deduction: deduction || "0",
+        cess_rate: percentage(cess || "0"),
+        slabs: [
+          ...slabs.map((row) => ({ up_to: row.up_to, rate: percentage(row.rate) })),
+          { up_to: null, rate: percentage(highestRate) },
+        ],
+        rebate: rebate
+          ? {
+              income_limit: rebateIncome,
+              maximum_amount: rebateAmount,
+              marginal_relief: rebateRelief,
+            }
+          : null,
+        surcharge_slabs: surcharge.map((row) => ({
+          over: row.over,
+          rate: percentage(row.rate),
+          marginal_relief: row.marginal_relief,
+        })),
+      },
+    };
+  const contents = JSON.stringify([from, to, payload.rules]);
+  const [original] = useState(contents);
+  const unchanged = Boolean(source) && contents === original;
   const lastLimit = slabs[slabs.length - 1].up_to;
   const formatIncome = (value: string) => Number(value).toLocaleString("en-IN", {
     style: "currency", currency: "INR", maximumFractionDigits: 2, minimumFractionDigits: 0,
@@ -110,45 +193,12 @@ export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
     setSurcharge((rows) =>
       rows.map((row, index) => (index === i ? { ...row, ...patch } : row)),
     );
+  const current = policies.find((item) => item.lifecycle_status === "active" && item.tax_regime === regime);
   if (draft)
     return (
       <div className="space-y-4">
-        <Notice>
-          {activated ? "Tax policy activated." : "Tax policy saved as draft."}
-        </Notice>
-        <Field label="Tax policy code" readOnly value={draft} />
-        {!activated && (
-          <>
-            <p className="text-sm text-muted">
-              Review the policy before activating it. Activation makes it
-              available for employee tax calculations.
-            </p>
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                className="size-4 accent-brand"
-                checked={replace}
-                onChange={(e) => setReplace(e.target.checked)}
-              />{" "}
-              Replace the current active version if one exists
-            </label>
-            <Button
-              disabled={action.busy}
-              onClick={() =>
-                action.run(async () => {
-                  await request("activateTaxPolicy", "POST", {
-                    tax_policy_code: draft,
-                    replace_active_policy: replace,
-                  });
-                  setActivated(true);
-                }, "Tax policy activated")
-              }
-            >
-              Activate policy
-            </Button>
-          </>
-        )}
-        {action.error && <Notice error>{action.error}</Notice>}
+        <Notice>Saved as {version}. These rules are not in use yet.</Notice>
+        <ActivatePolicy code={draft} regime={regime} replaces={year === initialYear ? current?.version ?? null : undefined} />
       </div>
     );
   return (
@@ -168,44 +218,20 @@ export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
           const result = await request<{ tax_policy_code: string }>(
             "createTaxPolicy",
             "POST",
-            {
-              tax_year: year,
-              tax_regime: regime,
-              version,
-              effective_from: from,
-              effective_to: to || null,
-              rules: {
-                standard_deduction: deduction || "0",
-                cess_rate: percentage(cess || "0"),
-                slabs: [
-                  ...slabs.map((row) => ({ up_to: row.up_to, rate: percentage(row.rate) })),
-                  { up_to: null, rate: percentage(highestRate) },
-                ],
-                rebate: rebate
-                  ? {
-                      income_limit: rebateIncome,
-                      maximum_amount: rebateAmount,
-                      marginal_relief: rebateRelief,
-                    }
-                  : null,
-                surcharge_slabs: surcharge.map((row) => ({
-                  over: row.over,
-                  rate: percentage(row.rate),
-                  marginal_relief: row.marginal_relief,
-                })),
-              },
-            },
+            payload,
           );
           setDraft(result.tax_policy_code);
         });
       }}
     >
       <div className="rounded-lg border border-line bg-canvas p-4 text-sm text-muted">
-        {year === REFERENCE_YEAR ? (
+        {source ? (
+          <p>You are changing the {regime} regime rules for {year}. Saving creates a new version ({version}); {source.version} stays as it is until you choose to start using the new rules.</p>
+        ) : year === REFERENCE_YEAR ? (
           <>
             <p className="font-medium text-ink">Editable reference values for FY {REFERENCE_YEAR}</p>
             <p className="mt-1">The defaults cover ordinary salary income for a resident individual{regime === "old" ? " under age 60" : ""}. Review and adjust them before saving and activating the policy. Changing the year or regime loads its reference values.</p>
-            <a className="mt-2 inline-block font-medium text-brand underline underline-offset-2"
+            <a className="mt-2 inline-block font-medium text-brand-strong underline underline-offset-2"
               href="https://www.incometaxindia.gov.in/documents/d/guest/income_tax_act_2025_as_amended_by_fa_act_2026-pdf" target="_blank" rel="noreferrer">Income Tax Act, 2025</a>
           </>
         ) : (
@@ -217,11 +243,13 @@ export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
           label="Financial year (YYYY-YY)"
           pattern="[0-9]{4}-[0-9]{2}"
           required
+          disabled={Boolean(source)}
           value={year}
           onChange={(e) => changeYear(e.target.value)}
         />
         <Select
           label="Tax regime"
+          disabled={Boolean(source)}
           value={regime}
           onChange={(e) => changeRegime(e.target.value)}
         >
@@ -430,9 +458,13 @@ export function TaxPolicyForm({ initialYear }: { initialYear: string }) {
         </Button>
       </section>
       {action.error && <Notice error>{action.error}</Notice>}
-      <Button type="submit" disabled={action.busy}>
-        {action.busy ? "Saving..." : "Save draft tax policy"}
-      </Button>
+      <div className="sticky -bottom-6 -mx-6 flex flex-wrap items-center gap-2 border-t border-line bg-surface px-6 py-3">
+        {onCancel && <Button variant="secondary" disabled={action.busy} onClick={onCancel}>Cancel</Button>}
+        <Button type="submit" disabled={action.busy || unchanged}>
+          {action.busy ? "Saving..." : "Save new rules"}
+        </Button>
+        {unchanged && <span className="text-sm text-muted">Change something to save.</span>}
+      </div>
     </form>
   );
 }

@@ -53,17 +53,17 @@ export function Login({
     }
   }
   return (
-    <main className="grid min-h-screen place-items-center bg-sidebar p-6">
+    <main className="sign-in grid min-h-screen place-items-center bg-linear-to-br from-black via-zinc-900 to-black p-6 text-ink">
       <div className="w-full max-w-md">
         <div className="mb-7 flex items-center justify-center gap-3">
-          <span className="grid size-11 place-items-center rounded-xl bg-brand text-white">
+          <span className="grid size-11 place-items-center rounded-xl bg-linear-to-tr from-[#1d4ed8] via-[#3b82f6] to-[#2dd4bf] text-white">
             <Wallet size={23} />
           </span>
-          <span className="text-lg font-semibold tracking-tight text-white">
+          <span className="text-lg font-semibold tracking-tight text-ink">
             Bespoke Payroll
           </span>
         </div>
-        <section className="rounded-2xl border border-line bg-surface p-7 shadow-sm sm:p-9">
+        <section className="rounded-2xl border border-white/10 bg-zinc-900/70 p-7 shadow-xl backdrop-blur sm:p-9">
           <h1 className="text-2xl font-semibold tracking-tight">Sign in</h1>
           <p className="mt-2 mb-7 text-sm text-muted">
             Sign in with your authorized payroll account.
@@ -99,7 +99,7 @@ export function Login({
             </div>
           )}
         </section>
-        <p className="mt-5 flex items-center justify-center gap-2 text-xs text-sidebar-muted">
+        <p className="mt-5 flex items-center justify-center gap-2 text-xs text-muted">
           <ShieldCheck size={15} /> Authorized Payroll staff only
         </p>
       </div>

@@ -16,16 +16,16 @@ export function Button({
   variant?: "primary" | "secondary" | "danger" | "ghost";
 }) {
   const palette = {
-    primary: "bg-brand text-white hover:bg-brand-hover",
-    secondary: "border border-line bg-surface text-ink hover:bg-canvas",
-    danger: "bg-danger text-white hover:opacity-90",
-    ghost: "text-brand hover:bg-brand-soft",
+    primary: "bg-brand text-on-brand hover:bg-brand-hover",
+    secondary: "border border-line bg-surface text-ink hover:bg-hover",
+    danger: "bg-danger text-surface hover:opacity-90",
+    ghost: "text-brand-strong hover:bg-brand-soft",
   };
   return (
     <button
       type="button"
       className={
-        "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 " +
+        "inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl px-3.5 py-2 text-sm font-semibold whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 " +
         palette[variant] +
         " " +
         className
@@ -36,6 +36,7 @@ export function Button({
 }
 export function Field({
   label: caption,
+  className = "",
   ...props
 }: InputHTMLAttributes<HTMLInputElement> & { label: string }) {
   return (
@@ -43,7 +44,7 @@ export function Field({
       {caption}
       <input
         {...props}
-        className="w-full min-w-0 rounded-lg border border-line bg-surface px-3 py-2.5 text-sm outline-none placeholder:text-muted/70 focus:border-brand focus:ring-2 focus:ring-brand-soft"
+        className={"w-full min-w-0 rounded-xl border border-line bg-surface px-3 py-2.5 text-sm outline-none placeholder:text-muted focus:border-blue-400 focus:ring-4 focus:ring-blue-500/10 disabled:cursor-not-allowed disabled:bg-canvas disabled:text-muted " + className}
       />
     </label>
   );
@@ -58,7 +59,7 @@ export function Select({
       {caption}
       <select
         {...props}
-        className="w-full rounded-lg border border-line bg-surface px-3 py-2.5 outline-none focus:border-brand focus:ring-2 focus:ring-brand-soft"
+        className="w-full rounded-xl border border-line bg-surface px-3 py-2.5 outline-none focus:border-blue-400 focus:ring-4 focus:ring-blue-500/10 disabled:cursor-not-allowed disabled:bg-canvas disabled:text-muted"
       >
         {children}
       </select>
@@ -75,7 +76,7 @@ export function Card({
   return (
     <section
       className={
-        "rounded-xl border border-line bg-surface p-5 shadow-sm sm:p-6 " +
+        "rounded-xl border border-line bg-surface p-5 shadow-card sm:p-6 " +
         className
       }
     >
@@ -84,32 +85,34 @@ export function Card({
   );
 }
 export function Badge({ status }: { status: string }) {
+  const text = label(status);
   const color =
-    status === "published" ||
-    status === "Statement generated" ||
-    status === "Ready to generate" ||
+    ["published", "Published"].includes(status)
+      ? "bg-info-soft text-brand-strong"
+      : status === "Statement generated" ||
     status === "Approved" ||
-    status === "Published" ||
     status === "sent" ||
     status === "sent to Nucleus" ||
     status === "reviewed" ||
     status === "enabled"
       ? "bg-success-soft text-success"
-      : status === "rejected" || status === "failed"
+      : ["rejected", "failed", "Rejected"].includes(status)
         ? "bg-danger-soft text-danger"
         : status === "preparing" ||
             status === "partially_published" ||
-            status === "pending"
+            status === "pending" ||
+            status === "Edited" ||
+            status.startsWith("Needs ")
           ? "bg-warning-soft text-warning"
-          : "bg-canvas text-muted";
+          : "bg-neutral-soft text-neutral";
   return (
     <span
       className={
-        "inline-flex rounded-full px-2.5 py-1 text-xs font-semibold capitalize " +
+        "inline-flex rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap " +
         color
       }
     >
-      {label(status)}
+      {text.charAt(0).toUpperCase() + text.slice(1)}
     </span>
   );
 }
@@ -119,16 +122,16 @@ export function Heading({
   actions,
 }: {
   title: string;
-  description: string;
+  description?: string;
   actions?: ReactNode;
 }) {
   return (
-    <header className="mb-7 flex flex-wrap items-end justify-between gap-4">
+    <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+        <h1 className="text-2xl font-bold tracking-tight">
           {title}
         </h1>
-        <p className="mt-2 text-sm text-muted">{description}</p>
+        {description && <p className="mt-1.5 text-sm text-muted">{description}</p>}
       </div>
       {actions}
     </header>
@@ -146,7 +149,7 @@ export function Notice({
       role={error ? "alert" : "status"}
       className={
         "rounded-lg p-3 text-sm " +
-        (error ? "bg-danger-soft text-danger" : "bg-brand-soft text-brand")
+        (error ? "bg-danger-soft text-danger" : "border border-line bg-brand-soft text-ink")
       }
     >
       {children}
@@ -156,13 +159,13 @@ export function Notice({
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="py-12 text-center text-sm text-muted">{children}</div>;
 }
-export const th = "px-4 py-3 text-left text-xs font-semibold text-muted";
-export const td = "px-4 py-3.5 text-sm align-middle";
+export const th = "px-2 sm:px-4 py-3 text-left text-xs font-semibold whitespace-nowrap has-[>.hidden]:hidden sm:has-[>.hidden]:table-cell text-muted";
+export const td = "px-2 sm:px-4 py-3.5 text-sm align-middle";
 export function Table({
   headers,
   children,
 }: {
-  headers: string[];
+  headers: ReactNode[];
   children: ReactNode;
 }) {
   return (
@@ -177,7 +180,7 @@ export function Table({
             ))}
           </tr>
         </thead>
-        <tbody className="divide-y divide-line [&>tr]:hover:bg-canvas/60">
+        <tbody className="divide-y divide-line [&>tr]:hover:bg-hover/60">
           {children}
         </tbody>
       </table>
@@ -251,7 +254,7 @@ export function Modal({
         onClose();
       }}
       className={
-        "fixed inset-0 m-auto max-h-[90vh] w-[calc(100%_-_2rem)] rounded-xl border border-line bg-surface p-0 text-ink shadow-xl backdrop:bg-ink/40 " +
+        "fixed inset-0 m-auto max-h-[90vh] w-[calc(100%_-_2rem)] rounded-xl border border-line bg-surface p-0 text-ink shadow-xl backdrop:bg-black/55 " +
         (workspace ? "max-w-7xl" : wide ? "max-w-5xl" : "max-w-2xl") +
           (stable ? " h-[85vh] overflow-hidden open:flex open:flex-col" : "")
       }

@@ -101,3 +101,61 @@ def save_monthly_inputs(employee_id: UUID, pay_period: str, body: MonthlyInput, 
                          employee_user_id=employee_id, details={"pay_period": pay_period, "item_count": len(items)})
     db.commit()
     return {"items": items}
+
+
+class PayComponent(OptionalItem):
+    employee_ids: list[UUID] = Field(min_length=1, max_length=1000)
+
+
+class AddComponents(BaseModel):
+    components: list[PayComponent] = Field(min_length=1, max_length=20)
+
+
+def validate_period(pay_period):
+    try:
+        if pay_period_dates(pay_period)[0].strftime("%Y-%m") != pay_period:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, "Expected pay period YYYY-MM") from None
+
+
+@router.get("/payroll/monthly-inputs/{pay_period}")
+def list_monthly_inputs(pay_period: str, current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
+    """Saved components for everyone in one month, keyed by employee."""
+    require_active_payroll_admin(current_user, db)
+    validate_period(pay_period)
+    rows = db.query(PayrollMonthlyInput).filter_by(pay_period=pay_period).all()
+    return {"items": {str(row.employee_id): editable_monthly_items(row.items) for row in rows}}
+
+
+@router.post("/payroll/monthly-inputs/{pay_period}")
+def add_monthly_components(pay_period: str, body: AddComponents, current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
+    """Add components to many employees at once. Everything is saved, or nothing is."""
+    actor = require_active_payroll_admin(current_user, db)
+    validate_period(pay_period)
+    added = {}
+    for component in body.components:
+        item = component.model_dump(mode="json", exclude={"employee_ids"})
+        for employee_id in set(component.employee_ids):
+            added.setdefault(employee_id, []).append(item)
+    # A fixed order keeps two administrators saving together from deadlocking.
+    employee_ids = sorted(added)
+    known = {row[0] for row in db.query(nc_EmployeeDetails.user_id).filter(
+        nc_EmployeeDetails.user_id.in_(employee_ids), nc_EmployeeDetails.deleted.is_(False)).all()}
+    if len(known) != len(employee_ids):
+        raise HTTPException(404, "An employee was not found; nothing was saved")
+    for employee_id in employee_ids:
+        db.execute(insert(PayrollMonthlyInput).values(
+            employee_id=employee_id, pay_period=pay_period, items=[], updated_by=actor.user_id,
+        ).on_conflict_do_nothing(index_elements=["employee_id", "pay_period"]))
+        row = db.query(PayrollMonthlyInput).filter_by(
+            employee_id=employee_id, pay_period=pay_period).with_for_update().populate_existing().one()
+        items = [*row.items, *added[employee_id]]
+        if len(items) > 100:
+            raise HTTPException(422, "An employee can have at most 100 components in a month; nothing was saved")
+        row.items = items
+        row.updated_by = actor.user_id
+        record_payroll_event(db, actor_user_id=actor.user_id, action="monthly_inputs_updated",
+                             employee_user_id=employee_id, details={"pay_period": pay_period, "item_count": len(items)})
+    db.commit()
+    return {"employee_count": len(employee_ids)}

@@ -64,7 +64,7 @@ export const month = () => today().slice(0, 7);
 export const label = (text: string) => text.replaceAll("_", " ");
 export const money = (value: string | null | undefined) =>
   value == null
-    ? "â€”"
+    ? "—"
     : Number.isFinite(Number(value))
       ? new Intl.NumberFormat("en-IN", {
           style: "currency",
@@ -72,3 +72,7 @@ export const money = (value: string | null | undefined) =>
           maximumFractionDigits: 2,
         }).format(Number(value))
       : value;
+export const dateTime = (value: string | null | undefined) =>
+  value ? new Date(value).toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" }) : "—";
+export const monthName = (period: string) =>
+  new Date(period + "-01T12:00:00").toLocaleDateString("en-IN", { month: "long", year: "numeric" });

@@ -37,7 +37,6 @@ const writeRoutes = new Set([
   "publishAnnualTax",
   "publishPayrollRun",
   "orchestration/payroll/generate",
-  "orchestration/payroll/approve-and-publish",
   "reviewPayslip",
   "rejectPayslip",
   "publishPayslip",
@@ -48,7 +47,9 @@ const profile = /^employees\/[0-9a-f-]+$/i;
 const monthly = /^employees\/[0-9a-f-]+\/monthly-inputs\/\d{4}-\d{2}$/i;
 const status = /^payslips\/[0-9a-f-]+\/nucleus-sync$/i;
 const retryDelivery = /^payslips\/[0-9a-f-]+\/nucleus-sync\/retry$/i;
-const regenerate = /^payslips\/[0-9a-f-]+\/regenerate$/i;
+const regenerate = /^payslips\/[0-9a-f-]+\/(regenerate|edit|recover-pdf)$/i;
+const slipLines = /^payslips\/[0-9a-f-]+\/lines$/i;
+const components = /^payroll\/monthly-inputs\/\d{4}-\d{2}$/;
 async function proxy(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
@@ -60,13 +61,17 @@ async function proxy(
       ? readRoutes.has(path) ||
         profile.test(path) ||
         monthly.test(path) ||
-        status.test(path)
+        status.test(path) ||
+        slipLines.test(path) ||
+        components.test(path)
       : method === "PUT"
         ? path === "payroll/schedule" ||
           profile.test(path) ||
           monthly.test(path)
         : writeRoutes.has(path) ||
-          regenerate.test(path) || retryDelivery.test(path);
+          regenerate.test(path) ||
+          retryDelivery.test(path) ||
+          components.test(path);
   if (!allowed)
     return NextResponse.json(
       { detail: "Unknown Payroll route" },

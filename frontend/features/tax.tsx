@@ -1,34 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Download } from "lucide-react";
+import { Check, Download, Pencil } from "lucide-react";
 import { Badge, Button, Card, Empty, Field, Heading, Modal, Notice, Pagination, Select, Table, td } from "../components/ui";
 import { DocumentPanel, DocumentWorkspace, RemotePdfPreview } from "../components/document-workspace";
 import { download, month, money, pdf, query, request } from "../lib/api";
 import { useAction, useQuery } from "../lib/hooks";
-import type { Employee, TaxResult } from "../lib/types";
-import { TaxPolicyForm } from "./tax-policy";
+import type { Employee, Policy, TaxResult } from "../lib/types";
+import { ActivatePolicy, TaxPolicyForm } from "./tax-policy";
 import { CompensationForm, TaxProfileForm } from "./employee-forms";
 
 function statementPath(item: TaxResult, preview = false) {
   return (preview ? "previewAnnualTaxStatement?" : "downloadAnnualTaxStatement?") + query({ tax_computation_code: item.tax_computation_code });
 }
-type Policy = {
-  tax_policy_code: string;
-  tax_regime: string;
-  version: string;
-  lifecycle_status: string;
-  effective_from: string;
-  effective_to: string | null;
-  created_at: string | null;
-  approved_at: string | null;
-  rules: {
-    standard_deduction: string;
-    cess_rate: string;
-    slabs: { up_to: string | null; rate: string }[];
-    rebate: { income_limit: string; maximum_amount: string; marginal_relief: boolean } | null;
-    surcharge_slabs: { over: string; rate: string; marginal_relief: boolean }[];
-  };
-};
-
 type TaxRow = {
   employee: Employee;
   regime: string | null;
@@ -84,7 +66,7 @@ const filters = [
   ["all", "All employees"], ["draft", "Awaiting approval"], ["reviewed", "Approved"], ["published", "Published"], ["setup", "Setup required"], ["exempt", "Tax exempt"],
 ] as const;
 
-export function AnnualTax() {
+export function AnnualTax({ initialSearch = "" }: { initialSearch?: string }) {
   const now = new Date();
   const yr = now.getFullYear() - (now.getMonth() < 3 ? 1 : 0);
   const [year, setYear] = useState(`${yr}-${String(yr + 1).slice(-2)}`);
@@ -92,18 +74,19 @@ export function AnnualTax() {
   return <>
     <Heading title="Annual tax" description="Review calculated tax and publish approved annual statements."
       actions={<Button variant="secondary" onClick={() => setArchive(value => !value)}>{archive ? "Back to annual tax" : "Published history"}</Button>} />
-    {archive ? <PublishedTaxStatements /> : <TaxWorkspace year={year} setYear={setYear} />}
+    {archive ? <PublishedTaxStatements /> : <TaxWorkspace initialSearch={initialSearch} year={year} setYear={setYear} />}
   </>;
 }
 
-function TaxWorkspace({ year, setYear }: { year: string; setYear: (year: string) => void }) {
+function TaxWorkspace({ year, setYear, initialSearch }: { initialSearch: string; year: string; setYear: (year: string) => void }) {
   const [policyOpen, setPolicyOpen] = useState(false);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [creating, setCreating] = useState(false);
+  const [editingPolicy, setEditingPolicy] = useState(false);
   const [activeId, setActiveId] = useState<string>();
   const [mode, setMode] = useState<"preview" | "tax" | "salary">("preview");
   const [selected, setSelected] = useState<string[]>([]);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [filter, setFilter] = useState("all");
   const [results, setResults] = useState<string[]>([]);
   const reviewRef = useRef<HTMLElement>(null);
@@ -160,7 +143,7 @@ function TaxWorkspace({ year, setYear }: { year: string; setYear: (year: string)
     <Card className="mb-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <Field label="Financial year" value={year} disabled={action.busy} onChange={e => { setYear(e.target.value); setSelected([]); setResults([]); close(); }} />
-        <Button variant="secondary" disabled={!validYear || action.busy} onClick={() => { setPolicyOpen(true); setPolicy(null); setCreating(false); }}>Tax policies</Button>
+        <Button variant="secondary" disabled={!validYear || action.busy} onClick={() => { setPolicyOpen(true); setPolicy(null); setCreating(false); setEditingPolicy(false); }}>Tax policies</Button>
       </div>
       <div className="mt-4 flex flex-wrap gap-4 rounded-lg bg-canvas p-3 text-sm">
         {["new","old"].map(regime => { const active = policies.find(item => item.tax_regime === regime && item.lifecycle_status === "active"); return <div key={regime} className="flex items-center gap-2"><span className="capitalize">{regime} regime</span><Badge status={active ? "Active" : "Setup required"} /></div>; })}
@@ -181,7 +164,7 @@ function TaxWorkspace({ year, setYear }: { year: string; setYear: (year: string)
         </div>
         <Table headers={["Select", "Employee", "Annual tax", "Monthly TDS", "Status"]}>{visible.map(row => <tr key={row.employee.employee_id} className={activeId === row.employee.employee_id ? "bg-brand-soft" : ""}>
           <td className={td}><input type="checkbox" className="size-4 accent-brand" aria-label={`Select ${row.employee.full_name} for publication`} disabled={action.busy || row.readiness !== "reviewed"} checked={selectedApproved.some(item => item.employee.employee_id === row.employee.employee_id)} onChange={e => setSelected(old => e.target.checked ? [...old, row.employee.employee_id] : old.filter(code => code !== row.employee.employee_id))} /></td>
-          <td className={td}><button className="text-left font-semibold hover:text-brand" disabled={action.busy} onClick={() => open(row)}>{row.employee.full_name}<span className="block text-xs font-normal capitalize text-muted">{row.employee.employee_code} · {row.regime ?? "Tax setup"}</span></button></td>
+          <td className={td}><button className="text-left font-semibold hover:text-brand-strong" disabled={action.busy} onClick={() => open(row)}>{row.employee.full_name}<span className="block text-xs font-normal capitalize text-muted">{row.employee.employee_code} · {row.regime ?? "Tax setup"}</span></button></td>
           <td className={td}>{row.readiness === "exempt" ? money("0") : ["draft","reviewed","published"].includes(row.readiness) ? money(row.computation?.projected_annual_tax) : "—"}</td>
           <td className={td}>{row.readiness === "exempt" ? money("0") : ["draft","reviewed","published"].includes(row.readiness) ? money(row.computation?.recommended_monthly_tds) : "—"}</td>
           <td className={td}><Badge status={statuses[row.readiness] ?? row.readiness} /></td>
@@ -206,8 +189,16 @@ function TaxWorkspace({ year, setYear }: { year: string; setYear: (year: string)
         <Empty>{statuses[active.readiness] ?? active.readiness}. Complete the relevant setup before review.</Empty>}
       </DocumentPanel>} />
     </section>
-    {policyOpen && <Modal title={creating ? "Create tax policy" : policy ? `${policy.tax_regime === "new" ? "New" : "Old"} regime rules` : "Tax policies"} wide stable onClose={() => { setPolicyOpen(false); void data.refresh(); }}>
-      {creating ? <><Button variant="ghost" onClick={() => {setCreating(false); void data.refresh();}}>Back to policies</Button><TaxPolicyForm initialYear={year} /></> : policy ? <><Button variant="ghost" onClick={() => setPolicy(null)}>Back to policies</Button><PolicyDetails policy={policy}/></> : <div className="space-y-4">
+    {policyOpen && <Modal title={creating ? "Create tax policy" : policy ? `${editingPolicy ? "Edit " : ""}${policy.tax_regime === "new" ? "New" : "Old"} regime rules` : "Tax policies"} wide stable onClose={() => { setPolicyOpen(false); void data.refresh(); }}>
+      {creating ? <><Button variant="ghost" onClick={() => {setCreating(false); void data.refresh();}}>Back to policies</Button><TaxPolicyForm initialYear={year} policies={policies} /></> : policy ? editingPolicy ? <>
+        <Button variant="ghost" onClick={() => { setEditingPolicy(false); setPolicy(null); void data.refresh(); }}>Back to policies</Button>
+        <TaxPolicyForm initialYear={year} policies={policies} source={policy} onCancel={() => setEditingPolicy(false)} />
+      </> : <>
+        <Button variant="ghost" onClick={() => { setPolicy(null); void data.refresh(); }}>Back to policies</Button>
+        <PolicyDetails policy={policy} />
+        {policy.lifecycle_status === "draft" && <div className="mt-5"><ActivatePolicy code={policy.tax_policy_code} regime={policy.tax_regime} replaces={policies.find(item => item.lifecycle_status === "active" && item.tax_regime === policy.tax_regime)?.version ?? null} /></div>}
+        {policy.lifecycle_status !== "retired" && <div className="sticky -bottom-6 -mx-6 mt-6 flex justify-end border-t border-line bg-surface px-6 py-3"><Button onClick={() => setEditingPolicy(true)}><Pencil size={15} /> Edit rules</Button></div>}
+      </> : <div className="space-y-4">
         <Button onClick={() => setCreating(true)}>New tax year / rules</Button>
         {policies.map(item => <div key={item.tax_policy_code} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line p-4"><div className="capitalize">{item.tax_regime} regime · {item.version} <Badge status={item.lifecycle_status}/><p className="mt-1 text-xs text-muted">Saved {policyDate(item.created_at)} · Activated {policyDate(item.approved_at)}</p></div><Button variant="secondary" onClick={() => setPolicy(item)}>View rules</Button></div>)}
         {!policies.length && <Empty>No policies for this financial year.</Empty>}
@@ -237,7 +228,7 @@ function PublishedTaxStatements() {
     {data.error && <Notice error>{data.error}</Notice>}{action.error && <Notice error>{action.error}</Notice>}
     <DocumentWorkspace list={<>
       <Table headers={["Employee", "Year", "Version", "Annual tax"]}>{rows.map(row => <tr key={row.computation.tax_computation_code} className={active?.computation.tax_computation_code === row.computation.tax_computation_code ? "bg-brand-soft" : ""}>
-        <td className={td}><button className="text-left font-semibold hover:text-brand" onClick={() => setActive(row)}>{row.employee_name}<span className="block text-xs text-muted">{row.employee_code}</span></button></td>
+        <td className={td}><button className="text-left font-semibold hover:text-brand-strong" onClick={() => setActive(row)}>{row.employee_name}<span className="block text-xs text-muted">{row.employee_code}</span></button></td>
         <td className={td}>{row.computation.tax_year}</td><td className={td}>{row.computation.version}</td><td className={td}>{money(row.computation.projected_annual_tax)}</td>
       </tr>)}</Table>
       {!rows.length && <Empty>{data.loading ? "Loading statements..." : "No published statements found."}</Empty>}
