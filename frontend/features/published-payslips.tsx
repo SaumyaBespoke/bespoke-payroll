@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Download, FileSpreadsheet } from "lucide-react";
+import { AlertTriangle, Download, FileSpreadsheet, RefreshCw } from "lucide-react";
 import { Badge, Button, Card, Empty, Field, Notice, Pagination, Select, Table, td } from "../components/ui";
 import { DocumentPanel, DocumentWorkspace } from "../components/document-workspace";
 import { dateTime, download, fileUrl, monthName, pdf, query, request } from "../lib/api";
@@ -14,7 +14,11 @@ export function PublishedPayslips({ runs }: { runs: Run[] }) {
   const [offset, setOffset] = useState(0);
   const [chosen, setActive] = useState<Slip>();
   const action = useAction();
-  const data = useQuery(() => request<{ total: number; payslips: Slip[] }>("getPublishedPayslips?" + query({ offset, limit: 25, ...(period ? { pay_period: period } : {}), ...(search ? { search } : {}) })), [period, search, offset], "published-payslips", page => page?.payslips.some(slip => slip.delivery_status === "pending") ? 5000 : false);
+  const retryAll = useAction();
+  const filters = { ...(period ? { pay_period: period } : {}), ...(search ? { search } : {}) };
+  const data = useQuery(() => request<{ total: number; failed_delivery_count: number; pending_delivery_count: number; payslips: Slip[] }>("getPublishedPayslips?" + query({ offset, limit: 25, ...filters })), [period, search, offset], "published-payslips", page => page?.pending_delivery_count ? 5000 : false);
+  const failed = data.data?.failed_delivery_count ?? 0;
+  const pending = data.data?.pending_delivery_count ?? 0;
   const rows = data.data?.payslips ?? [];
   const active = rows.find(slip => slip.payslip_code === chosen?.payslip_code) ?? chosen;
   const index = rows.findIndex(slip => slip.payslip_code === active?.payslip_code);
@@ -35,6 +39,16 @@ export function PublishedPayslips({ runs }: { runs: Run[] }) {
       {!period && <p className="mt-2 text-xs text-muted">Choose a month to export its list.</p>}
     </Card>
     {data.error && <Notice error>{data.error}</Notice>}{action.error && <Notice error>{action.error}</Notice>}
+    {failed > 0 && <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-danger-soft px-4 py-3 text-sm">
+      <AlertTriangle size={18} className="shrink-0 text-danger" aria-hidden="true" />
+      <p className="text-ink">{failed === 1 ? "1 payslip has" : `${failed} payslips have`} not reached Nucleus.</p>
+      <Button variant="secondary" className="ml-auto" disabled={retryAll.busy} onClick={() => void retryAll.run(async () => {
+        await request("retryFailedDeliveries?" + query(filters), "POST");
+        await data.refresh(true);
+      })}><RefreshCw size={15} /> {retryAll.busy ? "Retrying..." : failed === 1 ? "Retry" : `Retry all (${failed})`}</Button>
+    </div>}
+    {!failed && pending > 0 && <Notice>{pending === 1 ? "1 payslip is" : `${pending} payslips are`} being sent to Nucleus. This list updates by itself.</Notice>}
+    {retryAll.error && <Notice error>{retryAll.error}</Notice>}
     <DocumentWorkspace list={<>
       <Table headers={["Employee", "Month", "Version", "Nucleus delivery"]}>{rows.map(slip => <tr key={slip.payslip_code} className={active?.payslip_code === slip.payslip_code ? "bg-brand-soft" : ""}>
         <td className={td}><button className="text-left font-semibold hover:text-brand-strong" onClick={() => setActive(slip)}>{slipName(slip)}</button></td>

@@ -18,6 +18,7 @@ from sqlalchemy.orm import sessionmaker
 import main  # Register ORM models.
 import security
 from database import Base, engine
+from endpoints.payroll import admin_payslip_queue
 from endpoints.standalone import staff_logout
 from models.employeeDetails import nc_EmployeeDetails
 from models.payroll.audit import nc_payroll_audit_event
@@ -261,6 +262,45 @@ class DatabaseReliabilityTests(TestCase):
             self.assertNotEqual(keys[1], keys[2])
             with self.assertRaises(HTTPException):
                 nucleus_sync.retry_failed_delivery(self.db, payslip_code=code, actor=self.admin)
+
+    def test_retry_all_requeues_only_failed_deliveries_matching_filters(self):
+        first = self.create_payslip()
+        second = self.create_payslip(version=2, previous=first)
+        for code in (first, second):
+            row = self.db.get(PayslipNucleusSync, code)
+            row.status, row.last_error, row.retry_requires_new_key = "failed", "rejected", True
+        self.db.commit()
+        user = {"user_id": str(self.admin.user_id)}
+        with patch.object(admin_payslip_queue, "require_active_payroll_admin", return_value=self.admin):
+            listing = lambda: admin_payslip_queue.get_published_payslips(user, self.db, None, None, 0, 1)
+            retry = lambda period: admin_payslip_queue.retry_all_failed_deliveries(user, self.db, period, None)["retried_count"]
+            page = listing()
+            self.assertEqual((page["total"], len(page["payslips"]), page["failed_delivery_count"]), (2, 1, 2))
+            self.assertEqual(retry("2026-01"), 0)
+            self.assertEqual(retry("2026-12"), 2)
+            self.assertEqual(retry(None), 0)
+            page = listing()
+            self.assertEqual((page["failed_delivery_count"], page["pending_delivery_count"]), (0, 2))
+        rows = [self.db.get(PayslipNucleusSync, code) for code in (first, second)]
+        self.assertEqual([(r.status, r.last_error, r.delivery_generation) for r in rows], [("pending", None, 1)] * 2)
+        events = self.db.scalar(select(func.count()).select_from(nc_payroll_audit_event).where(nc_payroll_audit_event.action == "payslip_delivery_retried"))
+        self.assertEqual(events, 2)
+        self.db.commit()
+        sent = []
+
+        def submit(path, body):
+            sent.append(body["payslips"][0])
+            return {"rows": [{"status": "accepted", "payslip_code": str(uuid4())}]}
+
+        with patch.object(nucleus_sync, "SessionLocal", self.sessions), patch.object(nucleus_sync, "nucleus_request", side_effect=submit):
+            for _ in range(4):
+                for code in (first, second):
+                    self.db.get(PayslipNucleusSync, code).next_attempt_at = datetime.now(timezone.utc)
+                self.db.commit()
+                nucleus_sync._deliver_one()
+        self.db.expire_all()
+        self.assertEqual([self.db.get(PayslipNucleusSync, code).status for code in (first, second)], ["sent", "sent"])
+        self.assertEqual([item["version"] for item in sent], [1, 2])
 
     def test_reconciliation_retries_failed_deletes_and_keeps_all_published_versions(self):
         first = self.create_payslip()

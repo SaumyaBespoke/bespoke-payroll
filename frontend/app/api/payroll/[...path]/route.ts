@@ -40,6 +40,7 @@ const writeRoutes = new Set([
   "reviewPayslip",
   "rejectPayslip",
   "publishPayslip",
+  "retryFailedDeliveries",
   "correctPayslip",
   "replaceRejectedPayslip",
 ]);

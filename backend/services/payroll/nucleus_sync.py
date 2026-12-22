@@ -82,6 +82,37 @@ def delivery_status(row):
             "next_attempt_at": row.next_attempt_at if row.status == "pending" else None}
 
 
+def _requeue(db, *, row, slip, actor):
+    # A known row rejection is cached by Nucleus under the old key. Only this
+    # outcome warrants a new key. A timeout leaves the same key in place.
+    if row.retry_requires_new_key:
+        row.delivery_generation += 1
+        row.retry_requires_new_key = False
+    row.status = "pending"
+    row.next_attempt_at = datetime.now(timezone.utc)
+    row.last_error = None
+    record_payroll_event(db, actor_user_id=actor.user_id, action="payslip_delivery_retried",
+                         payroll_run_code=slip.payroll_run_code, payslip_code=slip.payslip_code,
+                         employee_user_id=slip.job_code, details={"pay_period": slip.pay_period, "version": slip.version})
+
+
+def retry_failed_deliveries(db, *, payslip_codes, actor) -> int:
+    """Requeue every failed delivery in the selection. The worker sends earlier versions first."""
+    rows = db.execute(
+        select(PayslipNucleusSync, nc_payslip)
+        .join(nc_payslip, nc_payslip.payslip_code == PayslipNucleusSync.payslip_code)
+        .where(PayslipNucleusSync.status == "failed", nc_payslip.lifecycle_status == "published",
+               PayslipNucleusSync.payslip_code.in_(payslip_codes))
+        .order_by(PayslipNucleusSync.payslip_code)
+        .with_for_update(of=PayslipNucleusSync)
+        .execution_options(populate_existing=True)
+    ).all()
+    for row, slip in rows:
+        _requeue(db, row=row, slip=slip, actor=actor)
+    db.commit()
+    return len(rows)
+
+
 def retry_failed_delivery(db, *, payslip_code, actor):
     row = db.get(PayslipNucleusSync, payslip_code, with_for_update=True)
     slip = db.get(nc_payslip, payslip_code)
@@ -96,17 +127,7 @@ def retry_failed_delivery(db, *, payslip_code, actor):
     if previous is not None and previous.status == "failed":
         raise HTTPException(409, "Retry the failed previous published version first")
 
-    # A known row rejection is cached by Nucleus under the old key. Only this
-    # outcome warrants a new key. A timeout leaves the same key in place.
-    if row.retry_requires_new_key:
-        row.delivery_generation += 1
-        row.retry_requires_new_key = False
-    row.status = "pending"
-    row.next_attempt_at = datetime.now(timezone.utc)
-    row.last_error = None
-    record_payroll_event(db, actor_user_id=actor.user_id, action="payslip_delivery_retried",
-                         payroll_run_code=slip.payroll_run_code, payslip_code=slip.payslip_code,
-                         employee_user_id=slip.job_code, details={"pay_period": slip.pay_period, "version": slip.version})
+    _requeue(db, row=row, slip=slip, actor=actor)
     db.commit()
     return delivery_status(row)
 

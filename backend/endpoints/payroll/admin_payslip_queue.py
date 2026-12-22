@@ -28,6 +28,7 @@ from services.payroll.missing_documents import list_payslips_missing_documents
 from services.payroll.storage_reconciliation import list_payslips_unreadable_documents
 from services.payroll.access import require_payslip_workflow_operator, require_active_payroll_admin
 from services.payroll.audit import record_payroll_event
+from services.payroll.nucleus_sync import retry_failed_deliveries
 from services.payroll.report_export import payroll_report_rows, csv_report, excel_report
 from services.payroll.payslip_versions import latest_payslip_version_filter
 
@@ -54,6 +55,17 @@ def _queue_item(payslip, employee, delivery, is_payroll_admin):
     )
 
 
+def _published_payslips(db, pay_period, search):
+    query = db.query(nc_payslip, nc_EmployeeDetails, PayslipNucleusSync).join(
+        nc_EmployeeDetails, nc_EmployeeDetails.user_id == nc_payslip.job_code,
+    ).outerjoin(PayslipNucleusSync, PayslipNucleusSync.payslip_code == nc_payslip.payslip_code).filter(nc_payslip.lifecycle_status == "published")
+    if pay_period:
+        query = query.filter(nc_payslip.pay_period == pay_period)
+    if search:
+        query = query.filter(or_(nc_EmployeeDetails.employee_code.icontains(search, autoescape=True), func.concat_ws(" ", nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name).icontains(search, autoescape=True)))
+    return query
+
+
 @router.get("/getPublishedPayslips")
 def get_published_payslips(
     current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
@@ -62,16 +74,25 @@ def get_published_payslips(
     offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
 ):
     require_active_payroll_admin(current_user, db)
-    query = db.query(nc_payslip, nc_EmployeeDetails, PayslipNucleusSync).join(
-        nc_EmployeeDetails, nc_EmployeeDetails.user_id == nc_payslip.job_code,
-    ).outerjoin(PayslipNucleusSync, PayslipNucleusSync.payslip_code == nc_payslip.payslip_code).filter(nc_payslip.lifecycle_status == "published")
-    if pay_period:
-        query = query.filter(nc_payslip.pay_period == pay_period)
-    if search:
-        query = query.filter(or_(nc_EmployeeDetails.employee_code.icontains(search, autoescape=True), func.concat_ws(" ", nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name).icontains(search, autoescape=True)))
-    total = query.count()
+    query = _published_payslips(db, pay_period, search)
+    # Count over the whole selection, not only the page being shown.
+    deliveries = dict(query.with_entities(PayslipNucleusSync.status, func.count(nc_payslip.payslip_code)).group_by(PayslipNucleusSync.status).all())
+    total = sum(deliveries.values())
     rows = query.order_by(nc_payslip.pay_period.desc(), nc_EmployeeDetails.first_name, nc_EmployeeDetails.last_name, nc_payslip.version.desc(), nc_payslip.payslip_code).offset(offset).limit(limit).all()
-    return {"total": total, "payslips": [_queue_item(payslip, employee, delivery, True) for payslip, employee, delivery in rows]}
+    return {"total": total, "failed_delivery_count": deliveries.get("failed", 0), "pending_delivery_count": deliveries.get("pending", 0),
+            "payslips": [_queue_item(payslip, employee, delivery, True) for payslip, employee, delivery in rows]}
+
+
+@router.post("/retryFailedDeliveries")
+def retry_all_failed_deliveries(
+    current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db),
+    pay_period: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    search: str | None = Query(default=None, max_length=150),
+):
+    """Retry every failed Nucleus delivery matching the published payslip filters."""
+    actor = require_active_payroll_admin(current_user, db)
+    codes = _published_payslips(db, pay_period, search).with_entities(nc_payslip.payslip_code)
+    return {"retried_count": retry_failed_deliveries(db, payslip_codes=codes, actor=actor)}
 
 
 @router.get("/getAdminPayslips", response_model=AdminPayslipListResponse)
