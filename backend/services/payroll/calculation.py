@@ -275,6 +275,14 @@ def resolve_payroll_readiness(db, *, employees, pay_period: str, replacement=Non
     return ready_employees, skipped_employees, tax_profiles, tax_tds_by_employee
 
 
+def resolve_payment_date(pay_period, payment_date=None):
+    period_start, period_end = pay_period_dates(pay_period)
+    payment_date = payment_date or period_end
+    if not period_start <= payment_date <= period_end:
+        raise HTTPException(422, "Payment date must fall inside the payroll pay period")
+    return payment_date
+
+
 def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, calculation_request, replacement=None, correction_reason=None) -> PayrollCalculationResult:
     """Create new draft payslips without mutating existing monthly records.
 
@@ -284,9 +292,7 @@ def calculate_payroll_run(db, *, payroll_run: nc_payroll_run, payroll_admin, cal
     rejected, or published slip.
     """
     period_start, period_end = pay_period_dates(payroll_run.pay_period)
-    payment_date = calculation_request.payment_date or period_end
-    if not period_start <= payment_date <= period_end:
-        raise HTTPException(status_code=422, detail="Payment date must fall inside the payroll pay period")
+    payment_date = resolve_payment_date(payroll_run.pay_period, calculation_request.payment_date)
 
     requested_ids = set(calculation_request.employee_user_ids or [])
     eligible_employees = eligible_payroll_employee_query(db).order_by(nc_EmployeeDetails.employee_code.asc()).all()

@@ -11,10 +11,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
 from models.user import PayrollLoginThrottle
+from services.password_policy import MIN_PASSWORD_LENGTH as PASSWORD_MIN_LENGTH, MAX_PASSWORD_LENGTH as PASSWORD_MAX_LENGTH
 
 ITERATIONS = 600_000
-PASSWORD_MIN_LENGTH = 8
-PASSWORD_MAX_LENGTH = 1024
 EMAIL_LIMIT = 5
 EMAIL_WINDOW = 900
 SOURCE_LIMIT = 600

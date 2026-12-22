@@ -23,6 +23,8 @@ class AdminPayslipListItem(BaseModel):
     delivery_status: Optional[str] = None
     delivery_attempts: Optional[int] = None
     delivery_error: Optional[str] = None
+    delivery_last_attempt_at: Optional[datetime] = None
+    delivery_sent_at: Optional[datetime] = None
     can_view_pdf: bool = False
     # Real figures for unpublished payslips under review; masked once published.
     gross_earnings: Optional[str] = None

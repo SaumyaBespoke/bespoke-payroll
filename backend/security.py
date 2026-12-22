@@ -28,10 +28,10 @@ def jwt_secret() -> str:
     return key
 
 
-def issue_staff_token(user_id: UUID) -> str:
+def issue_staff_token(user_id: UUID, token_version: int = 0) -> str:
     now = datetime.now(timezone.utc)
     return jwt.encode(
-        {"sub": str(user_id), "iss": TOKEN_ISSUER, "aud": TOKEN_AUDIENCE,
+        {"sub": str(user_id), "iss": TOKEN_ISSUER, "aud": TOKEN_AUDIENCE, "tv": token_version,
          "iat": now, "exp": now + timedelta(minutes=30)},
         jwt_secret(),
         algorithm="HS256",
@@ -47,15 +47,20 @@ def get_current_user(
         claims = jwt.decode(credentials.credentials, jwt_secret(), algorithms=["HS256"],
                             audience=TOKEN_AUDIENCE, issuer=TOKEN_ISSUER,
                             options={"require": ["sub", "iat", "exp"]})
-        return {"member_id": UUID(claims["sub"])}
+        version = claims.get("tv", 0)
+        if type(version) is not int or version < 0:
+            raise ValueError("Invalid token version")
+        return {"member_id": UUID(claims["sub"]), "token_version": version}
     except (jwt.InvalidTokenError, ValueError) as exc:
         raise HTTPException(status_code=401, detail="Invalid staff token") from exc
 
 
-def get_request_user(current_user: dict, db: Session) -> nc_user:
-    user = db.get(nc_user, current_user["member_id"])
+def get_request_user(current_user: dict, db: Session, *, lock: bool = False) -> nc_user:
+    user = db.get(nc_user, current_user["member_id"], with_for_update=lock, populate_existing=lock)
     if user is None or user.deleted or user.status != 1:
         raise HTTPException(status_code=403, detail="Inactive or unknown account")
+    if current_user.get("token_version", 0) != user.token_version:
+        raise HTTPException(status_code=401, detail="Staff session has been revoked")
     return user
 
 

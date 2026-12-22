@@ -9,6 +9,7 @@ from database import SessionLocal
 from models.user import nc_user
 from security import STAFF_ROLES
 from services.password_auth import hash_password
+from services.password_policy import require_acceptable_password
 
 
 def main():
@@ -28,7 +29,9 @@ def main():
         if password != confirmation:
             parser.error("Passwords do not match.")
         try:
+            require_acceptable_password(password, email=user.emailID, names=(user.firstName, user.lastName))
             user.password_hash = hash_password(password)
+            user.token_version += 1
         except ValueError as exc:
             parser.error(str(exc))
     print("Payroll password configured.")

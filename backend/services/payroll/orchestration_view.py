@@ -26,7 +26,7 @@ from models.user import nc_user
 from models.employeeDetails import nc_EmployeeDetails
 from schemas.payroll.runs import CalculatePayrollRunRequest
 from services.payroll.audit import record_payroll_event
-from services.payroll.calculation import calculate_payroll_run, eligible_payroll_employee_query
+from services.payroll.calculation import calculate_payroll_run, eligible_payroll_employee_query, resolve_payment_date
 from services.payroll.masking import admin_may_view_amounts, mask_amount
 from services.payroll.payslip_versions import has_newer_payslip_version, latest_payslip_version_filter
 from services.payroll.workflow import payroll_run_completeness, publish_payroll_run
@@ -200,6 +200,7 @@ def _sheet_amounts(payslip, **components) -> dict:
 
 def generate_for_period(db, *, actor, pay_period: str, payment_date=None, employee_user_ids=None) -> dict:
     """Create the month's run if needed, then generate draft payslips + PDFs."""
+    payment_date = resolve_payment_date(pay_period, payment_date)
     run = db.query(nc_payroll_run).filter(nc_payroll_run.pay_period == pay_period).with_for_update().first()
     if run is None:
         run = nc_payroll_run(pay_period=pay_period, lifecycle_status="preparing", created_by=actor.user_id)

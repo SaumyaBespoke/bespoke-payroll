@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 import security
 from database import get_db
 from services.payroll.access import require_payslip_workflow_operator, require_active_payroll_admin
+from services.payroll.document_recovery import recover_published_payslip
 from models.payroll.runs import nc_payroll_run
 from models.payroll.payslips import nc_payslip
 from schemas.payroll.runs import CalculatePayrollRunRequest
@@ -109,6 +110,7 @@ def payroll_orchestration_approve_and_publish(
 
 
 class RegenerateRequest(BaseModel):
+    payment_date: date | None = None
     correction_reason: str | None = Field(default=None, max_length=500)
 
 
@@ -126,6 +128,12 @@ def regenerate_draft(payslip_code: UUID, body: RegenerateRequest | None = None, 
     if source.lifecycle_status == "published" and not reason:
         raise HTTPException(422, "A correction reason is required for a published payslip")
     request = CalculatePayrollRunRequest(payroll_run_code=run.payroll_run_code,
-        employee_user_ids=[source.job_code], payment_date=source.payment_date)
+        employee_user_ids=[source.job_code], payment_date=(body.payment_date if body and body.payment_date else source.payment_date))
     result = calculate_payroll_run(db, payroll_run=run, payroll_admin=actor, calculation_request=request, replacement=source, correction_reason=reason or None)
     return {"generated_payslip_count": result.generated_payslip_count, "skipped_employees": result.skipped_employees}
+
+
+@router.post("/payslips/{payslip_code}/recover-pdf")
+def recover_payslip_pdf(payslip_code: UUID, current_user: dict = Depends(security.get_current_user), db: Session = Depends(get_db)):
+    actor = require_active_payroll_admin(current_user, db)
+    return recover_published_payslip(db, payslip_code=payslip_code, actor=actor)

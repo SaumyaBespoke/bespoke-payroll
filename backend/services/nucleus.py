@@ -8,9 +8,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class NucleusError(Exception):
-    def __init__(self, message: str, *, retryable: bool = True):
+    def __init__(self, message: str, *, retryable: bool = True, rejection_confirmed: bool = False):
         super().__init__(message)
         self.retryable = retryable
+        self.rejection_confirmed = rejection_confirmed
 
 
 class NoRedirect(HTTPRedirectHandler):

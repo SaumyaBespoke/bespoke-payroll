@@ -1,6 +1,6 @@
 """Durable publication queue and Nucleus receipt for each payslip version."""
 
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Integer, JSON, String, Text, func
+from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, ForeignKey, Integer, JSON, String, Text, false, func
 from sqlalchemy.dialects.postgresql import UUID
 
 from database import Base
@@ -19,3 +19,7 @@ class PayslipNucleusSync(Base):
     next_attempt_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
     nucleus_payslip_code = Column(UUID(as_uuid=True), nullable=True)
     last_error = Column(Text, nullable=True)
+    last_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    sent_at = Column(DateTime(timezone=True), nullable=True)
+    delivery_generation = Column(Integer, nullable=False, server_default="0")
+    retry_requires_new_key = Column(Boolean, nullable=False, server_default=false())

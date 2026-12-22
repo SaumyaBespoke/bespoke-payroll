@@ -4,6 +4,7 @@ import { payrollAccessToken } from "../../../../lib/auth";
 
 const readRoutes = new Set([
   "employees",
+  "employees/sync-status",
   "getPayrollRuns",
   "getAdminPayslips",
   "getPublishedPayslips",
@@ -26,6 +27,7 @@ const readRoutes = new Set([
 ]);
 const writeRoutes = new Set([
   "employees/sync",
+  "userlogout",
   "createCompensationVersion",
   "saveEmployeeTaxProfile",
   "createTaxPolicy",
@@ -45,6 +47,7 @@ const writeRoutes = new Set([
 const profile = /^employees\/[0-9a-f-]+$/i;
 const monthly = /^employees\/[0-9a-f-]+\/monthly-inputs\/\d{4}-\d{2}$/i;
 const status = /^payslips\/[0-9a-f-]+\/nucleus-sync$/i;
+const retryDelivery = /^payslips\/[0-9a-f-]+\/nucleus-sync\/retry$/i;
 const regenerate = /^payslips\/[0-9a-f-]+\/regenerate$/i;
 async function proxy(
   request: NextRequest,
@@ -63,7 +66,7 @@ async function proxy(
           profile.test(path) ||
           monthly.test(path)
         : writeRoutes.has(path) ||
-          regenerate.test(path);
+          regenerate.test(path) || retryDelivery.test(path);
   if (!allowed)
     return NextResponse.json(
       { detail: "Unknown Payroll route" },

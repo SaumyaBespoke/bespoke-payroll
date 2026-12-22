@@ -14,6 +14,7 @@ class nc_user(Base):
 
     user_id: Mapped[UUIDValue] = mapped_column(UUID(as_uuid=True), primary_key=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     emailID: Mapped[str] = mapped_column(String(254), nullable=False)
     firstName: Mapped[str] = mapped_column(String(100), nullable=False)
     lastName: Mapped[str] = mapped_column(String(100), nullable=False)

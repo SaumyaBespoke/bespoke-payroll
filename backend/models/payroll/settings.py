@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, CheckConstraint, Column, Date, ForeignKey, Integer, String
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from database import Base
@@ -27,3 +27,13 @@ class PayrollMonthlyInput(Base):
     pay_period = Column(String(7), primary_key=True)
     items = Column(JSONB, nullable=False)
     updated_by = Column(UUID(as_uuid=True), ForeignKey("nc_user.user_id"), nullable=False)
+
+
+class PayrollEmployeeSync(Base):
+    __tablename__ = "payroll_employee_sync"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_payroll_employee_sync_singleton"),)
+
+    id = Column(Integer, primary_key=True)
+    last_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    last_successful_at = Column(DateTime(timezone=True), nullable=True)
+    last_result = Column(JSONB, nullable=True)

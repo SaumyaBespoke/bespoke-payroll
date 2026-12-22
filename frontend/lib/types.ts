@@ -12,6 +12,23 @@ export type Employee = {
   work_location: string | null;
   active: boolean;
 };
+export type EmployeeSyncResult = {
+  added: number;
+  updated: number;
+  deactivated: number;
+  reactivated: number;
+  unchanged: number;
+  failed: number;
+  total: number;
+  status: "success" | "partial" | "failed";
+  errors: { employee_code: string; reason: string }[];
+  error?: string;
+};
+export type EmployeeSyncStatus = {
+  last_attempt_at: string | null;
+  last_successful_at: string | null;
+  last_result: EmployeeSyncResult | null;
+};
 export type PayrollReadiness = {
   employee_id: string;
   employee_code: string;
@@ -47,6 +64,8 @@ export type Slip = {
   delivery_status?: string | null;
   delivery_attempts?: number | null;
   delivery_error?: string | null;
+  delivery_last_attempt_at?: string | null;
+  delivery_sent_at?: string | null;
   can_view_pdf?: boolean;
 };
 export type Schedule = {

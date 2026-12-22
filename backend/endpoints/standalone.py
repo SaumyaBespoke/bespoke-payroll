@@ -1,10 +1,9 @@
 from typing import Annotated
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import security
@@ -15,9 +14,11 @@ from services.google_signin import google_email
 from services.password_auth import check_login_source, lock_email_attempt, verify_password
 from starlette.concurrency import run_in_threadpool
 from services.payroll.audit import record_payroll_event
-from services.nucleus import NucleusError, fetch_employee_directory
+from models.payroll.settings import PayrollEmployeeSync
+from services.payroll.employee_sync import PROFILE_FIELDS, sync_status, synchronize_employees
 from services.private_identifiers import FIELDS, normalize, read_identifiers, set_identifier
 from models.payroll.nucleus_sync import PayslipNucleusSync
+from services.payroll.nucleus_sync import delivery_status, retry_failed_delivery
 
 
 router = APIRouter()
@@ -30,7 +31,7 @@ class GoogleLogin(BaseModel):
 
 
 def staff_login_response(db, response, user, method):
-    token = security.issue_staff_token(user.user_id)
+    token = security.issue_staff_token(user.user_id, user.token_version)
     record_payroll_event(db, actor_user_id=user.user_id, action="staff_signed_in",
                          details={"method": method})
     db.commit()
@@ -83,6 +84,17 @@ def staff_google_login(body: GoogleLogin, db: Database, response: Response):
     return staff_login_response(db, response, user, "google")
 
 
+@router.post("/userlogout", tags=["Staff authentication"])
+def staff_logout(db: Database, staff: Staff):
+    user = security.get_request_user(staff, db, lock=True)
+    if user.accessLevel not in security.STAFF_ROLES:
+        raise HTTPException(403, "Staff account required")
+    user.token_version += 1
+    record_payroll_event(db, actor_user_id=user.user_id, action="staff_signed_out", details={})
+    db.commit()
+    return {"status": "success"}
+
+
 class EmployeeProfileInput(BaseModel):
     designation: str | None = Field(default=None, max_length=255)
     department: str | None = Field(default=None, max_length=100)
@@ -91,9 +103,6 @@ class EmployeeProfileInput(BaseModel):
     account_number: str | None = None
     pan_number: str | None = None
     uan_number: str | None = None
-
-
-PROFILE_FIELDS = ("designation", "department", "work_location", "bank_name")
 
 
 def _employee_item(employee: nc_EmployeeDetails) -> dict:
@@ -124,61 +133,16 @@ def list_employees(
     return {"employees": [_employee_item(employee) for employee in rows], "offset": offset, "limit": limit}
 
 
+@router.get("/employees/sync-status", tags=["Payroll employees"])
+def employee_sync_status(db: Database, staff: Staff):
+    security.require_roles(staff, db, (security.PAYROLL_ADMIN_ACCESS_LEVEL,))
+    return sync_status(db.get(PayrollEmployeeSync, 1))
+
+
 @router.post("/employees/sync", tags=["Payroll employees"])
 def sync_employees(db: Database, staff: Staff):
     actor = security.require_roles(staff, db, (security.PAYROLL_ADMIN_ACCESS_LEVEL,))
-    try:
-        entries = fetch_employee_directory()
-    except NucleusError as exc:
-        raise HTTPException(503, str(exc)) from exc
-    existing = {employee.employee_code: employee for employee in db.scalars(
-        select(nc_EmployeeDetails).with_for_update()
-    )}
-    added = updated = 0
-    for entry in entries:
-        code = entry["employee_code"]
-        employee = existing.get(code)
-        if not entry["is_active"]:
-            if employee and not employee.deleted:
-                employee.deleted = True
-                updated += 1
-                record_payroll_event(db, actor_user_id=actor.user_id, action="employee_deactivated",
-                                     employee_user_id=employee.user_id, details={"employee_code": code})
-            continue
-        first, _, last = entry["employee_name"].strip().partition(" ")
-        if not first or len(first) > 100 or len(last) > 100:
-            raise HTTPException(422, "Nucleus employee name is missing or too long")
-        created = employee is None
-        if created:
-            profile_id = uuid4()
-            employee = nc_EmployeeDetails(job_code=profile_id, user_id=profile_id, employee_code=code)
-            db.add(employee)
-            existing[code] = employee
-        changes = []
-        fields = {"first_name": first, "last_name": last, "work_email": entry.get("work_email"), "deleted": False}
-        fields.update({field: entry[field] for field in PROFILE_FIELDS if entry.get(field) is not None})
-        for field, value in fields.items():
-            if getattr(employee, field) != value:
-                setattr(employee, field, value)
-                changes.append(field)
-        saved = read_identifiers(employee)
-        for field in FIELDS:
-            value = normalize(field, entry.get(field))
-            if value and value != saved[field]:
-                set_identifier(employee, field, value)
-                changes.append(field)
-        if created or changes:
-            record_payroll_event(db, actor_user_id=actor.user_id,
-                                 action="employee_directory_linked" if created else "employee_directory_updated",
-                                 employee_user_id=employee.user_id, details={"employee_code": code, "changed_fields": changes})
-            added += int(created)
-            updated += int(not created)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(409, "Concurrent employee sync; retry") from exc
-    return {"added": added, "updated": updated, "total": len(entries)}
+    return synchronize_employees(db, actor)
 
 
 def _profile(db, employee_id):
@@ -241,7 +205,10 @@ def publication_status(payslip_code: UUID, db: Database, staff: Staff):
     row = db.get(PayslipNucleusSync, payslip_code)
     if row is None:
         raise HTTPException(status_code=404, detail="No Nucleus publication is queued for this payslip")
-    return {
-        "status": row.status, "attempts": row.attempts,
-        "nucleus_payslip_code": row.nucleus_payslip_code, "last_error": row.last_error,
-    }
+    return delivery_status(row)
+
+
+@router.post("/payslips/{payslip_code}/nucleus-sync/retry", tags=["Payslip workflow"])
+def retry_publication(payslip_code: UUID, db: Database, staff: Staff):
+    actor = security.require_roles(staff, db, (security.PAYROLL_ADMIN_ACCESS_LEVEL,))
+    return retry_failed_delivery(db, payslip_code=payslip_code, actor=actor)

@@ -154,8 +154,8 @@ def getPayrollRunSummary(payroll_run_code: UUID = Query(...), current_user: dict
 
 
 # Directory sync and sensitive profile access have their own audit views.
-DIRECTORY_ACTIONS = ("employee_directory_linked", "employee_directory_updated", "employee_deactivated")
-SECURITY_ACTIONS = ("employee_profile_viewed", "employee_identifiers_viewed", "staff_signed_in", "payslip_pdf_viewed", "payslip_pdf_downloaded")
+DIRECTORY_ACTIONS = ("employee_directory_linked", "employee_directory_updated", "employee_deactivated", "employee_reactivated")
+SECURITY_ACTIONS = ("employee_profile_viewed", "employee_identifiers_viewed", "staff_signed_in", "staff_signed_out", "payslip_pdf_viewed", "payslip_pdf_downloaded")
 
 
 @router.get("/getPayrollAuditEvents", response_model=PayrollAuditEventListResponse)

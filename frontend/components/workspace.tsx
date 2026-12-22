@@ -116,6 +116,10 @@ export function Workspace({
   }
   async function logout() {
     try {
+      const response = await fetch("/api/payroll/userlogout", { method: "POST", cache: "no-store" });
+      if (!response.ok && response.status !== 401 && response.status !== 403) {
+        throw new Error("Payroll sign-out is unavailable");
+      }
       await signOut({ redirect: false });
       channelRef.current?.postMessage("logout");
       queryClient.clear();

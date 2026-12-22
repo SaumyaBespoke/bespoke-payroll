@@ -47,6 +47,8 @@ def _queue_item(payslip, employee, delivery, is_payroll_admin):
         delivery_status=delivery.status if delivery else None,
         delivery_attempts=delivery.attempts if delivery else None,
         delivery_error=delivery.last_error if delivery else None,
+        delivery_last_attempt_at=delivery.last_attempt_at if delivery else None,
+        delivery_sent_at=delivery.sent_at if delivery else None,
         can_view_pdf=is_payroll_admin or admin_may_view_amounts(payslip),
         **_queue_amounts(payslip),
     )

@@ -355,6 +355,25 @@ class GoogleDrivePayslipGateway:
             return False
         return (metadata.get("mimeType") or "") == _PDF_MIME
 
+    def restore_trashed_pdf(self, file_id: str) -> str:
+        """Restore the original PDF ID, or report whether it already exists."""
+        try:
+            metadata = self._execute_read(self._client.files().get(
+                fileId=file_id, fields="id,mimeType,trashed", supportsAllDrives=True,
+            ))
+            if metadata.get("mimeType") != _PDF_MIME:
+                return "missing"
+            if not metadata.get("trashed"):
+                return "available"
+            self._client.files().update(
+                fileId=file_id, body={"trashed": False}, supportsAllDrives=True,
+            ).execute()
+            return "restored"
+        except Exception as exc:
+            if getattr(getattr(exc, "resp", None), "status", None) == 404:
+                return "missing"
+            raise self._storage_error(exc, "Payslip PDF storage is temporarily unavailable") from exc
+
     def download_pdf(self, file_id: str) -> bytes:
         from googleapiclient.http import MediaIoBaseDownload
 
