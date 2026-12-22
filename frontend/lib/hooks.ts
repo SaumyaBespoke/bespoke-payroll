@@ -46,5 +46,9 @@ export function useAction() {
       setBusy(false);
     }
   }
-  return { busy, error, message, run };
+  function clear() {
+    setError("");
+    setMessage("");
+  }
+  return { busy, error, message, run, clear };
 }

@@ -1,7 +1,10 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal
-from fastapi import APIRouter, Depends, HTTPException, status
+from types import SimpleNamespace
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 import security
@@ -16,6 +19,9 @@ from schemas.payroll.payslips import (
     PublishPayslipResponse,
     CorrectPayslipRequest,
     CorrectPayslipResponse,
+    DraftPayslipLinesResponse,
+    EditDraftPayslipRequest,
+    EditDraftPayslipResponse,
     RejectPayslipRequest,
     RejectPayslipResponse,
     ReplaceRejectedPayslipRequest,
@@ -32,6 +38,7 @@ from services.payroll.storage import PayslipDocumentStorageError
 from services.payroll.audit import record_payroll_event
 from services.payroll.access import require_active_payroll_admin, require_payslip_workflow_operator
 from services.payroll.nucleus_sync import queue_publication
+from services.private_identifiers import normalize, set_identifier
 from services.payroll.payslip_versions import (
     current_run_payslips_query,
     has_newer_payslip_version,
@@ -281,6 +288,7 @@ def _create_replacement_draft(
     payroll_admin,
     event_action: str,
     retain_payroll_run_link: bool,
+    uan_last_four: str | None = None,
 ):
     """Persist a new immutable draft/PDF/line set for a corrected payslip version.
 
@@ -310,6 +318,11 @@ def _create_replacement_draft(
         "net_pay": f"{net_pay:.2f}",
     }
     snapshot.setdefault("meta", {})["corrected_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    employee_snapshot = deepcopy(source.employee_snapshot)
+    if uan_last_four:
+        for details in (snapshot.setdefault("employee", {}), employee_snapshot):
+            if isinstance(details, dict):
+                details["uan"] = f"XXXXXXXX{uan_last_four}"
     replacement = nc_payslip(
         job_code=source.job_code, payslip_name=source.payslip_name,
         payroll_run_code=source.payroll_run_code if retain_payroll_run_link else None,
@@ -318,7 +331,7 @@ def _create_replacement_draft(
         period_end=source.period_end, payment_date=source.payment_date,
         paid_days=source.paid_days, lop_days=source.lop_days,
         gross_earnings=gross_earnings, total_deductions=total_deductions, net_pay=net_pay,
-        employee_snapshot=deepcopy(source.employee_snapshot), calculation_snapshot=snapshot,
+        employee_snapshot=employee_snapshot, calculation_snapshot=snapshot,
         lifecycle_status="draft", version=(source.version or 1) + 1,
         correction_reason=request.correction_reason.strip(), supersedes_payslip_code=source.payslip_code,
         created_by=payroll_admin.user_id,
@@ -480,4 +493,98 @@ def replaceRejectedPayslip(
         replacement_payslip_code=str(replacement.payslip_code),
         version=replacement.version,
         lifecycle_status=replacement.lifecycle_status,
+    )
+
+
+EDITABLE_STATES = ("draft", "reviewed", "rejected")
+
+
+@router.get("/payslips/{payslip_code}/lines", response_model=DraftPayslipLinesResponse)
+def get_draft_payslip_lines(
+    payslip_code: UUID,
+    response: Response,
+    current_user: dict = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return the pay lines of an unpublished payslip so Payroll Admin can edit them."""
+    require_active_payroll_admin(current_user, db)
+    payslip = db.get(nc_payslip, payslip_code)
+    if not payslip:
+        raise HTTPException(status_code=404, detail="Payslip not found")
+    if payslip.lifecycle_status not in EDITABLE_STATES:
+        raise HTTPException(status_code=409, detail="Published payslips must be corrected, not edited")
+    lines = db.query(nc_payslip_line).filter(
+        nc_payslip_line.payslip_code == payslip_code
+    ).order_by(nc_payslip_line.display_order).all()
+
+    def rows(line_type):
+        return [{"line_key": line.line_key, "display_label": line.display_label, "amount": line.amount}
+                for line in lines if line.line_type == line_type]
+
+    employee = (payslip.calculation_snapshot or {}).get("employee") or {}
+    response.headers["Cache-Control"] = "no-store"
+    return DraftPayslipLinesResponse(
+        payslip_code=str(payslip_code), earnings=rows("earning"), deductions=rows("deduction"),
+        uan_masked=employee.get("uan") if employee.get("uan") != "N/A" else None,
+    )
+
+
+@router.post("/payslips/{payslip_code}/edit", response_model=EditDraftPayslipResponse,
+             status_code=status.HTTP_201_CREATED)
+def edit_draft_payslip(
+    payslip_code: UUID,
+    body: EditDraftPayslipRequest,
+    current_user: dict = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create a new draft version with edited pay lines; the earlier version is kept for audit.
+
+    An approved or rejected payslip returns to draft, so changed figures are always reviewed again.
+    The saved salary structure and monthly adjustments are not changed.
+    """
+    payroll_admin = require_active_payroll_admin(current_user, db)
+    source = db.query(nc_payslip).filter(nc_payslip.payslip_code == payslip_code).with_for_update().first()
+    if not source:
+        raise HTTPException(status_code=404, detail="Payslip not found")
+    if source.lifecycle_status not in EDITABLE_STATES:
+        raise HTTPException(status_code=409, detail="Published payslips must be corrected, not edited")
+    payroll_run = db.query(nc_payroll_run).filter(
+        nc_payroll_run.payroll_run_code == source.payroll_run_code
+    ).with_for_update().first() if source.payroll_run_code else None
+    if not payroll_run or not _allows_payslip_work(payroll_run, source):
+        raise HTTPException(status_code=409, detail="Only payslips in an open payroll run can be edited")
+
+    uan_last_four = None
+    if body.uan_number and body.uan_number.strip():
+        uan = normalize("uan_number", body.uan_number)
+        if uan is None:
+            raise HTTPException(status_code=422, detail="PF number (UAN) must be 12 digits")
+        employee = db.query(nc_EmployeeDetails).filter(
+            nc_EmployeeDetails.user_id == source.job_code
+        ).with_for_update().first()
+        if not employee:
+            raise HTTPException(status_code=404, detail="Employee not found")
+        set_identifier(employee, "uan_number", uan)
+        uan_last_four = uan[-4:]
+        record_payroll_event(
+            db, actor_user_id=payroll_admin.user_id, action="employee_profile_updated",
+            employee_user_id=employee.user_id, details={"changed_fields": ["uan_number"]},
+        )
+    replacement = _create_replacement_draft(
+        db,
+        source=source,
+        request=SimpleNamespace(
+            earnings=body.earnings, deductions=body.deductions,
+            correction_reason=(body.reason or "").strip() or "Edited before publication",
+        ),
+        payroll_admin=payroll_admin,
+        event_action="payslip_draft_edited",
+        retain_payroll_run_link=True,
+        uan_last_four=uan_last_four,
+    )
+    return EditDraftPayslipResponse(
+        payslip_code=str(replacement.payslip_code), version=replacement.version,
+        lifecycle_status=replacement.lifecycle_status,
+        gross_earnings=f"{replacement.gross_earnings:.2f}",
+        total_deductions=f"{replacement.total_deductions:.2f}", net_pay=f"{replacement.net_pay:.2f}",
     )

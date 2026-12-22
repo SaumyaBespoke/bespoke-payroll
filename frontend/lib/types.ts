@@ -119,3 +119,20 @@ export type TaxResult = {
   recommended_monthly_tds: string;
   taxable_income: string;
 };
+export type Policy = {
+  tax_policy_code: string;
+  tax_regime: string;
+  version: string;
+  lifecycle_status: string;
+  effective_from: string;
+  effective_to: string | null;
+  created_at: string | null;
+  approved_at: string | null;
+  rules: {
+    standard_deduction: string;
+    cess_rate: string;
+    slabs: { up_to: string | null; rate: string }[];
+    rebate: { income_limit: string; maximum_amount: string; marginal_relief: boolean } | null;
+    surcharge_slabs: { over: string; rate: string; marginal_relief: boolean }[];
+  };
+};

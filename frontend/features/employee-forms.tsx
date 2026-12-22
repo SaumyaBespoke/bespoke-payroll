@@ -7,10 +7,12 @@ import type { Employee, OptionalItem } from "../lib/types";
 export function MonthlyItems({
   employeeId,
   period: initialPeriod,
+  fixedPeriod = false,
   onSaved,
 }: {
   employeeId: string;
   period?: string;
+  fixedPeriod?: boolean;
   onSaved?: () => void;
 }) {
   const [period, setPeriod] = useState(initialPeriod ?? month());
@@ -24,16 +26,15 @@ export function MonthlyItems({
   );
   return (
     <div className="space-y-5">
-      <Field
-        label="Pay period"
+      {!fixedPeriod && <Field
+        label="Month"
         type="month"
-        disabled={Boolean(initialPeriod)}
         value={period}
-        onChange={(e) => setPeriod(e.target.value)}
-      />
+        onChange={(e) => { if (e.target.value) setPeriod(e.target.value); }}
+      />}
       {data.error && <Notice error>{data.error}</Notice>}
       {data.loading ? (
-        <p className="text-sm text-muted">Loading adjustments…</p>
+        <p className="text-sm text-muted">Loading...</p>
       ) : (
         data.data && (
           <ItemEditor
@@ -68,7 +69,7 @@ function ItemEditor({
     );
   if (!editing) return (
     <section className="space-y-4">
-      <Notice>Monthly adjustments saved for {period}.</Notice>
+      <Notice>Saved. These apply to this month only.</Notice>
       {items.length ? (
         <dl className="divide-y divide-line rounded-lg border border-line px-4">
           {items.map((item, index) => <div key={index} className="flex items-center justify-between gap-3 py-3">
@@ -76,8 +77,8 @@ function ItemEditor({
             <dd className="font-medium">{item.kind === "deduction" ? "−" : "+"}{money(item.amount)}</dd>
           </div>)}
         </dl>
-      ) : <p className="text-sm text-muted">No monthly adjustments.</p>}
-      <Button variant="secondary" onClick={() => setEditing(true)}>Edit monthly adjustments</Button>
+      ) : <p className="text-sm text-muted">Nothing extra this month.</p>}
+      <Button variant="secondary" onClick={() => setEditing(true)}>Change</Button>
     </section>
   );
   return (
@@ -108,7 +109,7 @@ function ItemEditor({
           className="grid gap-3 rounded-lg border border-line p-4 sm:grid-cols-2"
         >
           <Field
-            label="Item name"
+            label="Name shown on the payslip"
             required
             maxLength={100}
             value={item.label}
@@ -144,11 +145,11 @@ function ItemEditor({
       ))}
       {!items.length && (
         <p className="rounded-lg bg-canvas p-4 text-sm text-muted">
-          No extra items have been added for this month.
+          Nothing extra has been added for this month.
         </p>
       )}
       <div className="space-y-2">
-        <p className="text-sm font-semibold">Add an optional item</p>
+        <p className="text-sm font-semibold">Add something</p>
         <div className="flex flex-wrap gap-2">
           <Button
             variant="secondary"
@@ -168,7 +169,7 @@ function ItemEditor({
       </div>
       <div className="flex justify-end">
         <Button type="submit" disabled={action.busy}>
-          {action.busy ? "Saving..." : "Save monthly adjustments"}
+          {action.busy ? "Saving..." : "Save"}
         </Button>
       </div>
       {action.error && <Notice error>{action.error}</Notice>}

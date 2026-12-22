@@ -74,24 +74,28 @@ export function Dashboard({
       label: "Employees",
       value: data?.eligible_employee_count,
       icon: Users,
+      tint: "bg-neutral-soft text-neutral",
       section: "employees" as const,
     },
     {
       label: "Drafts",
       value: data ? (counts.draft ?? 0) : undefined,
       icon: FileText,
+      tint: "bg-warning-soft text-warning",
       section: "runs" as const,
     },
     {
-      label: "Reviewed",
+      label: "Approved",
       value: data ? (counts.reviewed ?? 0) : undefined,
       icon: CheckCircle2,
+      tint: "bg-success-soft text-success",
       section: "runs" as const,
     },
     {
       label: "Published",
       value: data ? (counts.published ?? 0) : undefined,
       icon: Clock3,
+      tint: "bg-info-soft text-brand-strong",
       section: "runs" as const,
     },
   ];
@@ -103,21 +107,16 @@ export function Dashboard({
   return (
     <>
       <Heading
-        title="Payroll overview"
-        description="Track monthly runs, approvals and employee payments."
-        actions={
-          <Button onClick={() => navigate("runs")}>
-            <CalendarDays size={17} /> Manage payroll
-          </Button>
-        }
+        title="Dashboard"
+        description="See where this month’s payslips are and what to do next."
       />
       {error && (
         <div className="mb-4">
           <Notice error>{error}</Notice>
         </div>
       )}
-      <div className="mb-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {metrics.map(({ label, value, icon: Icon, section }) => (
+      <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {metrics.map(({ label, value, icon: Icon, tint, section }) => (
           <button
             key={label}
             onClick={() =>
@@ -126,10 +125,10 @@ export function Dashboard({
                 section === "runs" ? current?.payroll_run_code : undefined,
               )
             }
-            className="group rounded-xl border border-line bg-surface p-5 text-left shadow-sm transition-colors hover:border-brand/45"
+            className="group rounded-xl border border-line bg-surface p-4 text-left shadow-card transition-colors hover:border-brand/45"
           >
             <div className="flex items-center justify-between gap-3">
-              <div className="grid size-9 place-items-center rounded-lg bg-brand-soft text-brand">
+              <div className={"grid size-10 place-items-center rounded-xl " + tint}>
                 <Icon size={18} strokeWidth={1.8} />
               </div>
               <ArrowUpRight
@@ -137,11 +136,11 @@ export function Dashboard({
                 className="text-muted opacity-0 transition-opacity group-hover:opacity-100"
               />
             </div>
-            <p className="mt-4 text-sm font-medium text-muted">{label}</p>
+            <p className="mt-3 text-sm font-medium text-muted">{label}</p>
             {loading ? (
               <div className="mt-2 h-8 w-16 animate-pulse rounded bg-canvas motion-reduce:animate-none" />
             ) : (
-              <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums">
+              <p className="text-2xl font-bold tracking-tight tabular-nums">
                 {value ?? 0}
               </p>
             )}
@@ -149,11 +148,11 @@ export function Dashboard({
         ))}
       </div>
       <div className="grid gap-5 xl:grid-cols-3">
-        <Card className="xl:col-span-2">
+        <section className="rounded-xl border border-line bg-surface p-5 shadow-card sm:p-6 xl:col-span-2">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <p className="text-sm font-medium text-muted">Payroll period</p>
-              <h2 className="mt-1 text-xl font-semibold">
+              <p className="text-sm font-medium text-muted">This month</p>
+              <h2 className="mt-1 text-2xl font-bold">
                 {current
                   ? monthLabel(current.pay_period)
                   : loading
@@ -166,38 +165,38 @@ export function Dashboard({
           {current ? (
             <>
               <div className="mt-6 flex items-center justify-between gap-4 text-sm">
-                <span className="font-medium">Publication progress</span>
+                <span className="font-medium">Payslips published</span>
                 <span className="text-muted tabular-nums">
                   {published} of {expected} employees
                 </span>
               </div>
               <progress
-                className="mt-2 block h-2 w-full overflow-hidden rounded-full bg-canvas appearance-none [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-canvas [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-brand [&::-moz-progress-bar]:bg-brand"
+                className="mt-2 block h-2 w-full overflow-hidden rounded-full bg-hover appearance-none [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-transparent [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-brand [&::-moz-progress-bar]:bg-brand"
                 value={Math.min(published, expected)}
                 max={Math.max(1, expected)}
               />
               <div className="mt-5 grid grid-cols-2 gap-4 border-t border-line pt-4 sm:grid-cols-4">
                 <div>
-                  <div className="text-xs text-muted">Not generated</div>
-                  <div className="mt-1 text-lg font-semibold">
+                  <div className="text-xs text-muted">Not created yet</div>
+                  <div className="mt-1 text-xl font-bold">
                     {data?.not_generated_count ?? 0}
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-muted">Awaiting review</div>
-                  <div className="mt-1 text-lg font-semibold">
+                  <div className="text-xs text-muted">To review</div>
+                  <div className="mt-1 text-xl font-bold">
                     {counts.draft ?? 0}
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-muted">Needs correction</div>
-                  <div className="mt-1 text-lg font-semibold">
+                  <div className="text-xs text-muted">To fix</div>
+                  <div className="mt-1 text-xl font-bold">
                     {counts.rejected ?? 0}
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-muted">Awaiting publication</div>
-                  <div className="mt-1 text-lg font-semibold">
+                  <div className="text-xs text-muted">Ready to publish</div>
+                  <div className="mt-1 text-xl font-bold">
                     {counts.reviewed ?? 0}
                   </div>
                 </div>
@@ -210,11 +209,11 @@ export function Dashboard({
           )}
           <div className="mt-6">
             <Button onClick={() => navigate("runs", current?.payroll_run_code)}>
-              {current ? "Open payroll run" : "Generate drafts"}
+              {current ? "Continue payslips" : "Generate payslips"}
               <ArrowRight size={16} />
             </Button>
           </div>
-        </Card>
+        </section>
         <Card>
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-medium text-muted">Automation</span>
@@ -223,7 +222,7 @@ export function Dashboard({
             )}
           </div>
           <div className="mt-5 flex items-center gap-3">
-            <span className="grid size-10 place-items-center rounded-lg bg-brand-soft text-brand">
+            <span className="grid size-10 place-items-center rounded-lg bg-brand-soft text-brand-strong">
               <CalendarDays size={21} />
             </span>
             <h2 className="text-lg font-semibold">Next generation</h2>
@@ -257,7 +256,7 @@ export function Dashboard({
       <div className="mt-6 grid gap-5 xl:grid-cols-3">
         <Card className="xl:col-span-2">
           <div className="mb-4 flex items-center justify-between gap-3">
-            <h2 className="text-lg font-semibold">Recent payroll runs</h2>
+            <h2 className="text-lg font-semibold">Recent months</h2>
             <Button variant="ghost" onClick={() => navigate("runs")}>
               View all <ArrowRight size={15} />
             </Button>
@@ -302,7 +301,7 @@ export function Dashboard({
               key={item.created_at + i}
               className="flex gap-3 border-b border-line py-3 last:border-0"
             >
-              <span className="mt-1 grid size-7 shrink-0 place-items-center rounded-full bg-canvas text-muted">
+              <span className="mt-1 grid size-7 shrink-0 place-items-center rounded-full bg-brand-soft text-brand-strong">
                 <AlertCircle size={14} />
               </span>
               <div>

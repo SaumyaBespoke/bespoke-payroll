@@ -50,6 +50,7 @@ export function Workspace({
   );
   const [section, setSection] = useState<Section>(() => validSection(initialSection));
   const [run, setRun] = useState<string | undefined>(initialSection === "runs" && typeof initialRun === "string" ? initialRun : undefined);
+  const [employeeSearch, setEmployeeSearch] = useState("");
   const [sessionError, setSessionError] = useState("");
   const channelRef = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
@@ -102,7 +103,8 @@ export function Workspace({
       window.removeEventListener("payroll-data-changed", refresh);
     };
   }, [queryClient, authenticated, expiresAt]);
-  function navigate(section: Section, run?: string) {
+  function navigate(section: Section, run?: string, search = "") {
+    setEmployeeSearch(search);
     const url = new URL(window.location.href);
     url.searchParams.delete("error");
     if (section === "dashboard") url.searchParams.delete("section");
@@ -147,9 +149,9 @@ export function Workspace({
           </p>
         )}
         {section === "dashboard" && <Dashboard navigate={navigate} />}
-        {section === "employees" && <Employees />}
-        {section === "runs" && <Runs key={run ?? "runs"} initialRun={run} />}
-        {section === "tax" && <AnnualTax />}
+        {section === "employees" && <Employees key={employeeSearch} initialSearch={employeeSearch} />}
+        {section === "runs" && <Runs key={run ?? "runs"} initialRun={run} onSetup={person => navigate(["tax_statement_required", "tax_policy_required"].includes(person.status) ? "tax" : "employees", undefined, person.employee_code)} />}
+        {section === "tax" && <AnnualTax key={employeeSearch} initialSearch={employeeSearch} />}
         {section === "audit" && <Audit />}
         {section === "settings" && <SettingsPage />}
       </Shell>

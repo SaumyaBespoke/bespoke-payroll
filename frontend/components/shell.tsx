@@ -12,14 +12,15 @@ import {
   ChevronDown,
   UserRound,
 } from "lucide-react";
+import { ThemeToggle } from "./theme-toggle";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "./ui";
 
 export const navigation = [
-  { id: "dashboard", label: "Overview", icon: LayoutDashboard },
-  { id: "tax", label: "Annual tax", icon: FileText },
+  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { id: "runs", label: "Payslips", icon: CalendarDays },
   { id: "employees", label: "Employees", icon: Users },
-  { id: "runs", label: "Payroll runs", icon: CalendarDays },
+  { id: "tax", label: "Annual tax", icon: FileText },
   { id: "audit", label: "Audit history", icon: ClipboardList },
   { id: "settings", label: "Settings", icon: Settings },
 ] as const;
@@ -71,7 +72,7 @@ export function Shell({
   }
   const group = (heading: string, items: (typeof navigation)[number][]) => (
     <div>
-      <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-widest text-sidebar-muted">
+      <p className="px-3 pb-2 text-[11px] font-semibold uppercase tracking-wider text-sidebar-muted">
         {heading}
       </p>
       <div className="space-y-1">
@@ -81,23 +82,20 @@ export function Shell({
             aria-current={section === id ? "page" : undefined}
             onClick={() => nav(id)}
             className={
-              "flex min-h-10 w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors " +
+              "flex min-h-10 w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition-colors " +
               (section === id
-                ? "bg-sidebar-active text-white ring-1 ring-white/8"
-                : "text-sidebar-text hover:bg-sidebar-active hover:text-white")
+                ? "bg-sidebar-active text-brand-strong"
+                : "text-soft hover:bg-sidebar-hover hover:text-ink")
             }
           >
             <Icon
               size={18}
               strokeWidth={1.7}
               className={
-                section === id ? "text-sidebar-accent" : "text-sidebar-muted"
+                section === id ? "text-brand-strong" : "text-soft"
               }
             />
             <span>{label}</span>
-            {section === id && (
-              <span className="ml-auto size-1.5 rounded-full bg-sidebar-accent" />
-            )}
           </button>
         ))}
       </div>
@@ -105,15 +103,15 @@ export function Shell({
   );
   const sidebar = (
     <>
-      <div className="flex items-center gap-3 px-5 py-7">
-        <span className="grid size-10 place-items-center rounded-xl bg-brand text-white">
+      <div className="flex items-center gap-3 px-5 py-5">
+        <span className="grid size-10 place-items-center rounded-xl bg-linear-to-tr from-[#1d4ed8] via-[#3b82f6] to-[#2dd4bf] text-white">
           <Wallet size={22} strokeWidth={1.7} />
         </span>
         <div>
-          <div className="text-base font-semibold tracking-tight text-white">
+          <div className="text-base font-bold tracking-tight text-ink">
             Bespoke
           </div>
-          <div className="text-xs text-sidebar-muted">Payroll</div>
+          <div className="text-xs text-muted">Payroll</div>
         </div>
       </div>
       <nav
@@ -123,10 +121,10 @@ export function Shell({
         {group("Workspace", navigation.slice(0, 4))}
         {group("Administration", navigation.slice(4))}
       </nav>
-      <div className="mt-auto border-t border-white/10 p-4">
+      <div className="mt-auto border-t border-sidebar-line p-3">
         <button
           onClick={logout}
-          className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-sidebar-text hover:bg-sidebar-active hover:text-white"
+          className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold text-soft hover:bg-sidebar-hover hover:text-ink"
         >
           <LogOut size={17} />
           Sign out
@@ -136,16 +134,16 @@ export function Shell({
   );
   return (
     <div className="min-h-screen">
-      <aside className="fixed inset-y-0 left-0 hidden w-56 flex-col bg-sidebar lg:flex">
+      <aside className="fixed inset-y-0 left-0 hidden w-56 flex-col border-r border-sidebar-line bg-sidebar lg:flex">
         {sidebar}
       </aside>
       {mobile && (
-        <div className="fixed inset-0 z-40 bg-ink/40 lg:hidden">
+        <div className="fixed inset-0 z-40 bg-black/55 lg:hidden">
           <aside className="flex h-full w-64 flex-col bg-sidebar">
             <button
               aria-label="Close menu"
               onClick={() => setMobile(false)}
-              className="ml-auto p-3 text-white"
+              className="ml-auto p-3 text-ink"
             >
               <X size={20} />
             </button>
@@ -154,7 +152,7 @@ export function Shell({
         </div>
       )}
       <div className="lg:pl-56">
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between border-b border-line bg-surface px-5 sm:px-8">
+        <header className="sticky top-0 z-20 flex h-16 items-center justify-between bg-topbar px-5 backdrop-blur-xl sm:px-8">
           <div className="flex items-center gap-3">
             <button
               className="text-ink lg:hidden"
@@ -169,14 +167,16 @@ export function Shell({
               {navigation.find((n) => n.id === section)?.label}
             </span>
           </div>
+          <div className="flex items-center gap-3">
+          <ThemeToggle />
           <div ref={accountRef} className="relative">
             <button
               aria-expanded={account}
               aria-label="Account menu"
               onClick={() => setAccount(!account)}
-              className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-canvas"
+              className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-hover"
             >
-              <span className="grid size-9 place-items-center rounded-full bg-brand-soft text-sm font-semibold text-brand">
+              <span className="grid size-9 place-items-center rounded-full bg-avatar text-xs font-semibold text-white">
                 {initials || <UserRound size={18} />}
               </span>
               <span className="hidden max-w-44 truncate text-sm font-medium sm:inline">
@@ -198,6 +198,7 @@ export function Shell({
                 </Button>
               </div>
             )}
+          </div>
           </div>
         </header>
         <main className={`mx-auto px-5 py-7 sm:px-8 lg:py-9 ${section === "runs" || section === "tax" ? "max-w-[1800px]" : "max-w-7xl"}`}>

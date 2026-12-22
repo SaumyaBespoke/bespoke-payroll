@@ -6,13 +6,13 @@ export function getPayrollReadiness(period: string) {
 }
 
 export const readinessLabels: Record<string, string> = {
-  ready: "Ready to generate",
-  already_generated: "Payslip already exists",
-  tax_profile_required: "Tax profile required",
-  salary_required: "Salary structure required",
-  tax_statement_required: "Tax statement required",
-  tax_policy_required: "Tax policy required",
-  outside_employment: "Outside employment period",
+  ready: "Ready",
+  already_generated: "Payslip created",
+  tax_profile_required: "Needs tax profile",
+  salary_required: "Needs salary",
+  tax_statement_required: "Needs tax statement",
+  tax_policy_required: "Needs tax policy",
+  outside_employment: "Not employed",
   employment_date_mismatch: "Check joining date",
 };
 
@@ -65,5 +65,29 @@ export async function employeePayslips(
     );
     if (offset + page.payslips.length >= page.total || !page.payslips.length)
       return slips;
+  }
+}
+
+export const slipName = (slip: Slip) => [slip.employee_first_name, slip.employee_last_name].filter(Boolean).join(" ");
+export const slipPath = (slip: Pick<Slip, "payslip_code">, action = "viewAdminPayslip") => action + "?" + query({ payslip_code: slip.payslip_code });
+export const slipStatus = (slip: Slip) =>
+  slip.lifecycle_status === "reviewed" ? "Approved"
+    : slip.lifecycle_status === "draft" && slip.version > 1 ? "Edited"
+      : slip.lifecycle_status;
+/** Only approved payslips can be published; the API enforces the same rule. */
+export const canPublish = (slip: Slip) => slip.lifecycle_status === "reviewed";
+/** Drafts can be ticked to approve, approved ones to publish. */
+export const canSelect = (slip: Slip) => slip.lifecycle_status === "draft" || canPublish(slip);
+
+/** Every approved payslip in a month, across all pages. */
+export async function approvedPayslips(runId: string): Promise<Slip[]> {
+  const slips: Slip[] = [];
+  const limit = 100;
+  for (let offset = 0; ; offset += limit) {
+    const page = await request<{ payslips: Slip[]; total: number }>("getAdminPayslips?" + query({
+      payroll_run_code: runId, include_history: "false", offset, limit, lifecycle_status: "reviewed",
+    }));
+    slips.push(...page.payslips);
+    if (offset + page.payslips.length >= page.total || !page.payslips.length) return slips.filter(canPublish);
   }
 }

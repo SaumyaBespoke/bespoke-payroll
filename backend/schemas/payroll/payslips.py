@@ -125,6 +125,32 @@ class ReplaceRejectedPayslipRequest(CorrectPayslipRequest):
 class ReplaceRejectedPayslipResponse(CorrectPayslipResponse):
     pass
 
+class EditDraftPayslipRequest(BaseModel):
+    """Replace every pay line on an unpublished payslip, for this month only."""
+
+    earnings: List[CorrectionPayslipLine] = Field(min_length=1, max_length=100)
+    deductions: List[CorrectionPayslipLine] = Field(default_factory=list, max_length=100)
+    reason: Optional[str] = Field(default=None, max_length=500)
+    # Saved on the employee profile as well as this payslip. Omit to keep the current number.
+    uan_number: Optional[str] = Field(default=None, max_length=20)
+
+
+class EditDraftPayslipResponse(BaseModel):
+    payslip_code: str
+    version: int
+    lifecycle_status: str
+    gross_earnings: str
+    total_deductions: str
+    net_pay: str
+
+
+class DraftPayslipLinesResponse(BaseModel):
+    payslip_code: str
+    earnings: List[CorrectionPayslipLine]
+    deductions: List[CorrectionPayslipLine]
+    uan_masked: Optional[str] = None
+
+
 class MissingPayslipDocumentItem(BaseModel):
     """One payslip row that has no stored PDF locator."""
 

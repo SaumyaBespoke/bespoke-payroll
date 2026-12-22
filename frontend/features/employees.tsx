@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { RefreshCw, ChevronRight } from "lucide-react";
-import { PdfPreview } from "../components/pdf-preview";
 import {
   Button,
   Card,
@@ -17,14 +16,16 @@ import {
 import { useAction, useQuery } from "../lib/hooks";
 import { request, query, pdf, download, money, month } from "../lib/api";
 import { listRuns, employeePayslips, getPayrollReadiness, readinessLabels } from "../lib/payroll-data";
-import type { Employee } from "../lib/types";
+import type { Employee, EmployeeSyncStatus, Slip } from "../lib/types";
+import { EmployeeSyncSummary } from "./employee-sync";
+import { PayslipPdf } from "./publication";
 import {
   CompensationForm,
   MonthlyItems,
   TaxProfileForm,
 } from "./employee-forms";
-export function Employees() {
-  const [search, setSearch] = useState("");
+export function Employees({ initialSearch = "" }: { initialSearch?: string }) {
+  const [search, setSearch] = useState(initialSearch);
   const [offset, setOffset] = useState(0);
   const data = useQuery(
     () =>
@@ -49,6 +50,7 @@ export function Employees() {
   const [employee, setEmployee] = useState<Employee>();
   const [savedMessage, setSavedMessage] = useState("");
   const sync = useAction();
+  const syncStatus = useQuery(() => request<EmployeeSyncStatus>("employees/sync-status"), [], "employee-sync-status");
   function open(item: Employee, mode: typeof modal) {
     setSavedMessage("");
     setEmployee(item);
@@ -62,15 +64,18 @@ export function Employees() {
     <>
       <Heading
         title="Employees"
-        description="Manage employee profiles, compensation and monthly payroll inputs."
+        description="Open a person to see or change their details, salary, tax and payslips."
         actions={
           <Button disabled={sync.busy} onClick={() => sync.run(async () => {
-            await request<{added: number; updated: number}>("employees/sync", "POST");
-          }, "Employee synchronization completed")}>
-            <RefreshCw size={17} /> {sync.busy ? "Synchronizing..." : "Sync employees"}
+            try { await request("employees/sync", "POST"); }
+            // A failed sync is recorded too, so show its details either way.
+            finally { await syncStatus.refresh(true); }
+          })}>
+            <RefreshCw size={17} /> {sync.busy ? "Syncing..." : "Sync"}
           </Button>
         }
       />
+      <EmployeeSyncSummary status={syncStatus.data} loading={syncStatus.loading} error={syncStatus.error} />
       <Card>
         <div className="mb-5 max-w-md">
           <Field
@@ -83,38 +88,36 @@ export function Employees() {
             }}
           />
         </div>
-        {sync.error && <Notice error>{sync.error}</Notice>}
-        {sync.message && <Notice>{sync.message}</Notice>}
+        {sync.error && syncStatus.data?.last_result?.error !== sync.error && <Notice error>{sync.error}</Notice>}
         {savedMessage && !modal && <Notice>{savedMessage}</Notice>}
         {data.error && <Notice error>{data.error}</Notice>}
         {readiness.error && <Notice error>{readiness.error}</Notice>}
-        <p className="mb-3 text-xs text-muted">Payroll readiness for {new Date(payrollMonth + "-01T12:00:00").toLocaleDateString("en-IN", { month: "long", year: "numeric" })}</p>
-        <Table headers={["Employee", "Department", "Designation", "Payroll readiness", "Actions"]}>
+        <Table headers={["Employee", <span key="role" className="hidden sm:inline">Role</span>, `${new Date(payrollMonth + "-01T12:00:00").toLocaleDateString("en-IN", { month: "long" })} payslip`, ""]}>
           {data.data?.employees.map((item) => {
             const status = readinessByEmployee.get(item.employee_id)?.status;
             const setupTab = status === "salary_required" ? "compensation" : status === "tax_profile_required" || status === "employment_date_mismatch" ? "tax" : "profile";
             return (
-            <tr key={item.employee_id}>
+            <tr key={item.employee_id} className="cursor-pointer" onClick={() => open(item, setupTab)}>
               <td className={td}>
                 <div className="font-semibold">{item.full_name}</div>
-                <div className="text-xs text-muted">{item.employee_code}</div>
-                {item.work_email && (
-                  <div className="text-xs text-muted">{item.work_email}</div>
-                )}
+                <div className="text-xs text-muted">{item.employee_code}{item.work_email && <span className="hidden lg:inline"> · {item.work_email}</span>}</div>
               </td>
-              <td className={td}>{item.department ?? "—"}</td>
-              <td className={td}>{item.designation ?? "—"}</td>
+              <td className={td + " hidden sm:table-cell"}>
+                <div>{item.designation ?? "—"}</div>
+                <div className="text-xs text-muted">{item.department ?? "—"}</div>
+              </td>
               <td className={td}>
                 {item.active ? (
                   status ? <Badge status={readinessLabels[status] ?? status} /> : <span className="text-xs text-muted">{readiness.loading ? "Checking..." : "Unavailable"}</span>
                 ) : <Badge status="Inactive" />}
               </td>
-              <td className={td}>
+              <td className={td + " w-px text-right"}>
                 <Button
-                  variant="secondary"
-                  onClick={() => open(item, setupTab)}
+                  variant={setupTab === "profile" ? "ghost" : "secondary"}
+                  aria-label={`${setupTab === "compensation" ? "Add salary for" : setupTab === "tax" ? "Add tax details for" : "Open"} ${item.full_name}`}
+                  onClick={(event) => { event.stopPropagation(); open(item, setupTab); }}
                 >
-                  {setupTab === "compensation" ? "Set up salary" : setupTab === "tax" ? "Open tax profile" : "Open employee"} <ChevronRight size={16} />
+                  <span className="hidden sm:inline">{setupTab === "compensation" ? "Add salary" : setupTab === "tax" ? "Add tax details" : "Open"}</span> <ChevronRight size={16} />
                 </Button>
               </td>
             </tr>
@@ -124,7 +127,7 @@ export function Employees() {
           <Empty>
             {data.loading
               ? "Loading employees…"
-              : "No employees found. Sync employees from Nucleus."}
+              : "No employees found. Choose “Sync” to load them from Nucleus."}
           </Empty>
         )}
         <div className="mt-4 flex justify-end gap-2">
@@ -175,8 +178,8 @@ export function Employees() {
                   [
                     ["profile", "Profile"],
                     ["tax", "Tax"],
-                    ["compensation", "Pay details"],
-                    ["items", "Monthly adjustments"],
+                    ["compensation", "Salary"],
+                    ["items", "Extra pay & deductions"],
                     ["history", "Payslips"],
                   ] as const
                 ).map(([key, name]) => (
@@ -308,14 +311,8 @@ function EmployeeHistory({ employee }: { employee: Employee }) {
     [selected, employee.employee_id],
     "employee-payslips",
   );
-  const [url, setUrl] = useState("");
+  const [viewing, setViewing] = useState<Slip>();
   const action = useAction();
-  useEffect(
-    () => () => {
-      if (url) URL.revokeObjectURL(url);
-    },
-    [url],
-  );
   return (
     <div className="space-y-4">
       <Select
@@ -323,7 +320,7 @@ function EmployeeHistory({ employee }: { employee: Employee }) {
         value={selected}
         onChange={(e) => {
           setRunId(e.target.value);
-          setUrl("");
+          setViewing(undefined);
         }}
       >
         <option value="">Select period</option>
@@ -354,16 +351,7 @@ function EmployeeHistory({ employee }: { employee: Employee }) {
                   <Button
                     variant="ghost"
                     disabled={action.busy}
-                    onClick={() =>
-                      action.run(async () =>
-                        setUrl(
-                          await pdf(
-                            "viewAdminPayslip?" +
-                              query({ payslip_code: slip.payslip_code }),
-                          ),
-                        ),
-                      )
-                    }
+                    onClick={() => setViewing(slip)}
                   >
                     View
                   </Button>
@@ -397,12 +385,12 @@ function EmployeeHistory({ employee }: { employee: Employee }) {
             : "No payslips for this employee in the selected period."}
         </Empty>
       )}
-      {url && (
+      {viewing && (
         <>
-          <Button variant="secondary" onClick={() => setUrl("")}>
+          <Button variant="secondary" onClick={() => setViewing(undefined)}>
             Close preview
           </Button>
-          <PdfPreview url={url} />
+          <PayslipPdf key={viewing.payslip_code} slip={viewing} />
         </>
       )}
     </div>
