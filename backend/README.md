@@ -50,9 +50,14 @@ Use [.env.example](.env.example) as the list of backend settings. In particular:
 | `PAYSLIP_STORAGE_ROOT` | Local private storage and PDF rendering directory |
 | `PAYSLIP_CHROME_EXECUTABLE` | Optional Chrome executable for PDF rendering |
 | `PAYROLL_PDF_CONCURRENCY` | Maximum concurrent PDF renders per process (default 4) |
-| `PAYROLL_UPLOAD_CONCURRENCY` | Maximum concurrent cloud uploads per process (default 4) |
+| `PAYROLL_UPLOAD_CONCURRENCY` | Maximum concurrent uploads and fresh publication PDF checks per process (default 8) |
+| `PAYROLL_METADATA_CONCURRENCY` | Maximum concurrent independent Nucleus deliveries per process (default 4, range 1–8) |
 | `PAYROLL_RUN_BACKGROUND_WORKERS` | Enable background tasks in the API process (default true) |
 | `PAYROLL_EMPLOYER_NAME`, `PAYROLL_EMPLOYER_ADDRESS`, `PAYROLL_DEFAULT_LOCATION` | PDF branding and fallback location |
+
+Monthly generation requests can be queued by the Payroll UI. The existing backend background worker (or standalone worker container) claims requests from the database, renders and uploads through the bounded document pool, and commits each successful draft independently. Progress is polled through the generation endpoint only while a request is active. Finished jobs are removed after processing, except for unresolved failures with their original payment date and retry reasons. Resolved failures are cleaned when subsequent generation succeeds. An interrupted worker can resume queued requests without regenerating committed drafts. Configure PAYROLL_PDF_CONCURRENCY and PAYROLL_UPLOAD_CONCURRENCY in the backend/worker environment (1–16 each), then restart the affected processes to apply changes. The default limits are 4 render slots and 8 upload slots per process.
+
+PDF previews use a per-process memory cache for successful cloud PDFs and annual tax draft renderings (60-second expiry with automatic memory cleanup, up to 64 documents and 16 MiB). Authorization runs on every request. Explicit downloads and publication verification read storage directly.
 
 Configure private values through the local environment or deployment platform. Use independent signing and encryption keys and retain the encryption key across deployments.
 
@@ -127,11 +132,11 @@ Nucleus must include the employee-directory extension that returns all Payroll f
 
 When a monthly payslip is published, Payroll commits a metadata job alongside the published record in `payroll_nucleus_sync`. A background worker submits metadata to Nucleus with a stable idempotency key. Nucleus resolves the employee code and stores the published metadata. Replacements reference the previous accepted Nucleus payslip code when applicable. Employees use the existing authenticated Nucleus payslip list, view and download APIs; annual tax statements remain in Payroll.
 
-Delivery has three persisted statuses: pending, sent and failed. Temporary failures automatically retry with increasing delays up to 15 minutes. Terminal Nucleus rejections stop automatic retries and expose an error reason in Payroll. Payroll Admins can retry failed deliveries after resolving the error. Retry attempts and successful delivery times are recorded. Ambiguous failures retain the original idempotency key; a confirmed rejection can use a new key to avoid replaying the rejected receipt. Previously published records may have no recorded delivery timestamp. The published-history CSV and Excel exports support manual metadata import using the existing Nucleus import endpoint.
+Delivery has three persisted statuses: pending, sent and failed. Independent employee deliveries run concurrently, each with its own queue row and idempotency key. Corrected versions wait for their preceding published version's Nucleus receipt. Temporary failures automatically retry with increasing delays up to 15 minutes. Terminal Nucleus rejections stop automatic retries and expose an error reason in Payroll. Payroll Admins can retry failed deliveries after resolving the error. Retry attempts and successful delivery times are recorded. Ambiguous failures retain the original idempotency key; a confirmed rejection can use a new key to avoid replaying the rejected receipt. Previously published records may have no recorded delivery timestamp. The published-history CSV and Excel exports support manual metadata import using the existing Nucleus import endpoint.
 
 ## Document storage and recovery
 
-Monthly payroll generation prepares calculation snapshots on the database thread and renders and uploads documents concurrently. A reusable Chromium instance per process opens isolated browser contexts, with bounded rendering and upload concurrency. Annual tax preview and publication use the same renderer. The frontend submits annual publications in groups of four using the existing API. Each monthly batch waits for all in-flight documents before committing or rolling back, and tracks uploaded documents for cleanup if the batch fails.
+Monthly payroll generation prepares calculation snapshots on the database thread and renders and uploads documents concurrently. A reusable Chromium instance per process opens isolated browser contexts. Annual tax preview and publication use the same renderer, and the frontend submits up to eight annual publication requests concurrently. Monthly generation commits each successful draft independently and cleans unreferenced uploads after failures. Monthly publication uses the same bounded worker pool to verify selected PDFs concurrently against storage before committing publication and creating metadata delivery records. Uploads and publication checks share the cloud I/O limit.
 
 PostgreSQL stores calculations, version snapshots and private PDF references. Monthly PDFs use `PAYSLIP_<employee_code>_<YYYY-MM>_v<version>_<payslip_code>.pdf` in year and employee-code folders (under the `payslips/` prefix in S3). Annual tax files use `annual-tax-statements/<financial-year>/<employee-code>/TAX_STATEMENT_<employee_code>_<financial-year>_v<version>_<upload-id>.pdf`. Unique storage names allow a failed attempt to be retried while database versions remain consistent. Previous published documents and legacy file references remain readable.
 
@@ -144,6 +149,18 @@ To migrate previously published local annual statements into configured cloud st
 ```
 
 The command updates the database reference after successful upload and skips statements already stored in the cloud. Subsequent reconciliation removes unreferenced local copies.
+
+## Operation timing
+
+Payroll operation timings are written to the backend or worker process log with the `PAYROLL_TIMING` prefix. Durations are in milliseconds. Monthly generation and publication include batch counts, while individual PDF renders, uploads, retrievals and review or publication API requests include their own timings.
+
+For containerized development, follow the API and worker logs from the repository root.
+
+```powershell
+docker compose -f compose.yaml -f compose.app.yaml logs -f backend worker
+```
+
+The frontend browser console records PDF download and time-to-first-page durations, along with the total annual tax publication batch duration because annual statements are published through concurrent individual API requests.
 
 ## Testing
 
@@ -163,6 +180,7 @@ $env:PAYROLL_RUN_DB_TESTS = '1'
 ## Calculation and document behavior
 
 - Payroll uses a fixed 30-day proration basis. Employees employed throughout the entire month receive 30 paid days, including February. Partial employment months use overlapping calendar days capped at 30. Loss-of-pay days are currently zero.
+- Salary versions apply from their effective date. A missing earlier salary version can be saved before the first configured version and ends the day before that version starts. For a tax-applicable employee, review and publish the revised annual tax calculation to generate the earlier month's payslip. Historical payroll credits TDS already deducted on published payslips for other months in the financial year.
 - Annual tax calculations use salary earnings, Payroll TDS already deducted and the saved tax policy, including the standard deduction. Employee-specific deductions and other or previous-employer income are outside the current salary-only scope. The annual tax computation statement is an internal Payroll document.
 - Published PDFs remain available through the private storage reference. Payroll Admins can call `POST /payslips/{payslip_code}/recover-pdf` to restore a published monthly PDF at the original S3 key or local path from its saved calculation. A trashed Drive file can be restored with the same ID. A permanently deleted Drive file requires a replacement publication because a new Drive ID would invalidate the Nucleus reference.
 
@@ -190,4 +208,4 @@ The backend Dockerfile includes Python dependencies and Playwright Chromium. The
 | API | `python -m uvicorn main:app --host 0.0.0.0 --port 8001` |
 | Worker | `python -m worker` |
 
-Set `PAYROLL_RUN_BACKGROUND_WORKERS=false` for API containers when running the standalone worker. The worker runs the payroll schedule, Nucleus metadata delivery and document cleanup. Both containers use the same PostgreSQL database and document storage configuration. For local filesystem storage, provide a shared persistent volume; for cloud storage, use the configured private bucket or Drive folder.
+Set `PAYROLL_RUN_BACKGROUND_WORKERS=false` for API containers when running the standalone worker. The worker runs queued payroll generation, the payroll schedule, Nucleus metadata delivery and document cleanup. Both containers use the same PostgreSQL database and document storage configuration. For local filesystem storage, provide a shared persistent volume; for cloud storage, use the configured private bucket or Drive folder.

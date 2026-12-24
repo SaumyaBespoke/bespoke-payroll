@@ -3,6 +3,12 @@ import { useState } from "react";
 import { Wallet, ShieldCheck } from "lucide-react";
 import { Button, Field, Notice } from "./ui";
 
+function loginDestination() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("error");
+  return url.pathname + url.search;
+}
+
 export function Login({
   configured,
   googleConfigured,
@@ -25,9 +31,10 @@ export function Login({
     setBusy(true);
     setError("");
     try {
-      const result = await signIn("credentials", { email, password, redirect: false, callbackUrl: "/" });
+      const destination = loginDestination();
+      const result = await signIn("credentials", { email, password, redirect: false, callbackUrl: destination });
       if (result?.ok && !result.error) {
-        window.location.assign("/");
+        window.location.assign(destination);
         return;
       }
       setError(result?.error === "TooManyAttempts"
@@ -46,7 +53,7 @@ export function Login({
     setBusy(true);
     setError("");
     try {
-      await signIn("google", { callbackUrl: "/" });
+      await signIn("google", { callbackUrl: loginDestination() });
     } catch {
       setError("Unable to start Google sign-in. Please try again.");
       setBusy(false);

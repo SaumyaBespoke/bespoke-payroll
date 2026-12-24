@@ -5,8 +5,18 @@ import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import { Button, Notice } from "./ui";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
-export function PdfPreview({ url }: { url: string }) {
+export async function loadPdfJs() {
+  const pdfjs = await import("pdfjs-dist");
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+    "pdfjs-dist/build/pdf.worker.min.mjs",
+    import.meta.url,
+  ).toString();
+  return pdfjs;
+}
+
+export function PdfPreview({ data, startedAt }: { data: ArrayBuffer; startedAt: number }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const initialViewLogged = useRef(false);
   const [document, setDocument] = useState<PDFDocumentProxy>();
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(100);
@@ -18,21 +28,18 @@ export function PdfPreview({ url }: { url: string }) {
       | ReturnType<(typeof import("pdfjs-dist"))["getDocument"]>
       | undefined;
     setDocument(undefined);
+    initialViewLogged.current = false;
     setPage(1);
     setLoading(true);
     setError("");
     async function load() {
       try {
-        const pdfjs = await import("pdfjs-dist");
-        pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-          "pdfjs-dist/build/pdf.worker.min.mjs",
-          import.meta.url,
-        ).toString();
-        const response = await fetch(url);
-        const data = await response.arrayBuffer();
+        const pdfjs = await loadPdfJs();
         if (!active) return;
         task = pdfjs.getDocument({
-          data,
+          // PDF.js transfers its input to the worker. Preserve the response
+          // buffer for a restarted effect, including React development mode.
+          data: data.slice(0),
           enableXfa: false,
         });
         const result = await task.promise;
@@ -51,7 +58,7 @@ export function PdfPreview({ url }: { url: string }) {
       active = false;
       void task?.destroy().catch(() => {});
     };
-  }, [url]);
+  }, [data]);
   useEffect(() => {
     if (!document) return;
     let active = true;
@@ -62,12 +69,21 @@ export function PdfPreview({ url }: { url: string }) {
       try {
         const pdfPage = await document!.getPage(page);
         if (!active || !canvas.current) return;
-        const viewport = pdfPage.getViewport({ scale: 2.5 });
+        const natural = pdfPage.getViewport({ scale: 1 });
+        const width = canvas.current.parentElement?.clientWidth || natural.width;
+        const scale = Math.max(1, Math.min(2.5, width * zoom / 100 * window.devicePixelRatio / natural.width));
+        const viewport = pdfPage.getViewport({ scale });
         canvas.current.width = Math.ceil(viewport.width);
         canvas.current.height = Math.ceil(viewport.height);
         render = pdfPage.render({ canvas: canvas.current, viewport });
         await render.promise;
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          if (!initialViewLogged.current) {
+            initialViewLogged.current = true;
+            console.info("PAYROLL_TIMING operation=pdf_preview_ready", { duration_ms: Math.round(performance.now() - startedAt) });
+          }
+        }
       } catch {
         if (active) {
           setError("This page could not be displayed.");
@@ -80,7 +96,7 @@ export function PdfPreview({ url }: { url: string }) {
       active = false;
       render?.cancel();
     };
-  }, [document, page]);
+  }, [document, page, zoom, startedAt]);
   return (
     <section className="rounded-xl border border-line bg-canvas p-3 sm:p-5">
       <div className="mb-3 flex items-center justify-between gap-2">

@@ -55,6 +55,7 @@ export async function employeePayslips(
       "getAdminPayslips?" +
         query({
           payroll_run_code: runId,
+          employee_user_id: employeeId,
           include_history: "true",
           offset,
           limit,

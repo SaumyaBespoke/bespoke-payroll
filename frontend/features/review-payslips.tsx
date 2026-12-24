@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Download, Pencil } from "lucide-react";
 import { Badge, Button, Empty, Field, Modal, Notice, Pagination, Select, Table, td } from "../components/ui";
 import { DocumentPanel, DocumentWorkspace } from "../components/document-workspace";
 import { download, money, monthName, pdf, query, request } from "../lib/api";
 import { useAction, useQuery } from "../lib/hooks";
-import { canPublish, canSelect, employeePayslips, approvedPayslips, slipName, slipPath, slipStatus } from "../lib/payroll-data";
+import { canPublish, canSelect, approvedPayslips, slipName, slipPath, slipStatus } from "../lib/payroll-data";
 import type { Slip } from "../lib/types";
 import { CompensationForm, MonthlyItems } from "./employee-forms";
 import { EditPayslip } from "./edit-payslip";
@@ -23,7 +23,7 @@ type Queue = {
 const statusFilters = [["", "All"], ["draft", "Draft"], ["reviewed", "Approved"], ["rejected", "Rejected"], ["published", "Published"]] as const;
 const MAX_PUBLISH = 1000;
 
-export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (editing: boolean) => void }) {
+export function ReviewPayslips({ id, onEditing, generationActive = false }: { id: string; onEditing: (editing: boolean) => void; generationActive?: boolean }) {
   const [offset, setOffset] = useState(0);
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<Slip[]>([]);
@@ -33,13 +33,13 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
   const [editing, setEditing] = useState<Slip>();
   const [confirming, setConfirming] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [bulkOperation, setBulkOperation] = useState<"approve" | "publish">();
   const [reason, setReason] = useState("");
-  const opened = useRef(false);
   const action = useAction();
   const publishing = useAction();
   const data = useQuery(() => request<Queue>("getAdminPayslips?" + query({
     payroll_run_code: id, offset, limit: 25, include_history: "false", ...(filter ? { lifecycle_status: filter } : {}),
-  })), [id, offset, filter], "payslip-queue", queue => queue?.payslips.some(slip => slip.delivery_status === "pending") ? 5000 : false);
+  })), [id, offset, filter], "payslip-queue", queue => generationActive ? 2000 : queue?.payslips.some(slip => slip.delivery_status === "pending") ? 5000 : false, true, 0);
   const rows = data.data?.payslips ?? [];
   const selectable = rows.filter(canSelect);
   const active = rows.find(slip => slip.payslip_code === activeCode) ?? (activeFallback?.payslip_code === activeCode ? activeFallback : undefined);
@@ -49,15 +49,7 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
   const openCount = (data.data?.draft_count ?? 0) + approvedCount;
   const index = rows.findIndex(slip => slip.payslip_code === activeCode);
   const selectedDrafts = selected.filter(slip => !canPublish(slip));
-  const busy = action.busy || publishing.busy || data.refreshing;
-
-  // Show the first payslip straight away where there is room beside the list.
-  const first = rows[0];
-  useEffect(() => {
-    if (!first || opened.current) return;
-    opened.current = true;
-    if (window.matchMedia("(min-width: 1024px)").matches) { setActiveCode(first.payslip_code); setActiveFallback(first); }
-  }, [first]);
+  const busy = action.busy || publishing.busy || data.loading;
 
   function open(slip: Slip) { setActiveCode(slip.payslip_code); setActiveFallback(slip); setMode("preview"); setReason(""); }
   function close() { setActiveCode(undefined); setActiveFallback(undefined); setMode("preview"); setReason(""); }
@@ -73,11 +65,13 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
       setActiveFallback(updated); setMode("preview"); setReason("");
       if (lifecycle === "rejected") deselect(slip);
       else setSelected(old => old.map(item => item.payslip_code === slip.payslip_code ? updated : item));
-      await data.refresh(true);
+      await data.refresh();
     }, message);
   }
   function approveSelected() {
     const drafts = selectedDrafts;
+    setApproving(false);
+    setBulkOperation("approve");
     void publishing.run(async () => {
       let done = 0;
       try {
@@ -87,7 +81,6 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
           setSelected(old => old.map(item => item.payslip_code === slip.payslip_code ? { ...item, lifecycle_status: "reviewed" } : item));
           setActiveFallback(old => old?.payslip_code === slip.payslip_code ? { ...old, lifecycle_status: "reviewed" } : old);
         }
-        setApproving(false);
       } catch (cause) {
         const problem = cause instanceof Error ? cause.message : "Request failed";
         throw new Error(`${done} of ${drafts.length} approved. ${slipName(drafts[done])}: ${problem}`);
@@ -97,25 +90,25 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
     }, `${drafts.length} payslip${drafts.length === 1 ? "" : "s"} approved. You can publish ${drafts.length === 1 ? "it" : "them"} now.`);
   }
   function publish() {
+    setConfirming(false);
+    setBulkOperation("publish");
     void publishing.run(async () => {
       await request("publishPayrollRun", "POST", { payroll_run_code: id, payslip_codes: selected.map(slip => slip.payslip_code) });
-      setSelected([]); setConfirming(false); setFilter(""); setOffset(0); close();
-      await data.refresh(true);
+      setSelected([]); setFilter(""); setOffset(0); close();
+      await data.refresh();
     }, `${selected.length} payslip${selected.length === 1 ? "" : "s"} published.`);
   }
   function correct(slip: Slip) {
     void action.run(async () => {
       const response = await request<{ generated_payslip_count: number; skipped_employees: { reason: string }[] }>(`payslips/${slip.payslip_code}/regenerate`, "POST", { correction_reason: reason.trim() });
       if (!response.generated_payslip_count) throw new Error(response.skipped_employees[0]?.reason ?? "No draft was created");
-      const latest = (await employeePayslips(id, slip.employee_user_id)).filter(version => version.version > slip.version).sort((a, b) => b.version - a.version)[0];
-      if (!latest) throw new Error("A new draft was created. Open the employee's latest payslip.");
-      setFilter(""); setOffset(0); open(latest);
+      setFilter(""); setOffset(0); close();
       await data.refresh(true);
     }, "Corrected draft created. Check and approve it, then publish.");
   }
 
   if (editing) return <EditPayslip key={editing.employee_user_id} slip={editing} runId={id}
-    onSaved={slip => { deselect(editing); setEditing(slip); open(slip); }}
+    onSaved={slip => { deselect(editing); setEditing(slip); close(); }}
     onBack={() => { setEditing(undefined); onEditing(false); }} />;
 
   return <section className="space-y-4">
@@ -131,8 +124,10 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
       </div>
     </div>
     {data.error && <Notice error>{data.error}</Notice>}
-    {action.error && <Notice error>{action.error}</Notice>}
+    {action.error && mode !== "correct" && <Notice error>{action.error}</Notice>}
     {action.message && <Notice>{action.message}</Notice>}
+    {publishing.busy && <p role="status" className="text-sm text-muted">{bulkOperation === "publish" ? "Verifying PDFs and publishing selected payslips…" : "Approving selected payslips…"}</p>}
+    {publishing.error && <Notice error>{publishing.error}</Notice>}
     {publishing.message && <Notice>{publishing.message}</Notice>}
     {selected.length > MAX_PUBLISH && <Notice error>Publish up to {MAX_PUBLISH.toLocaleString("en-IN")} payslips at a time.</Notice>}
     <DocumentWorkspace list={<>
@@ -170,7 +165,7 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
       </> : undefined}>
       {mode === "preview" ? <>
         {active.rejection_reason && active.lifecycle_status === "rejected" && <div className="mb-3"><Notice error>Rejected: {active.rejection_reason}. Choose Edit to fix it.</Notice></div>}
-        <div className="mb-3 empty:hidden"><DeliveryStatus key={active.payslip_code} slip={active} onRetried={() => data.refresh(true)} /></div>
+        <div className="mb-3 empty:hidden"><DeliveryStatus key={active.payslip_code} slip={active} onRetried={() => data.refresh()} /></div>
         {active.lifecycle_status === "published" && <div className="mb-3"><Notice>Published, so it can&apos;t be edited. To change it, choose “Correct this payslip”.</Notice></div>}
         <div className="mb-3 empty:hidden"><PayslipVersions key={active.payslip_code} slip={active} runId={id} /></div>
         {active.can_view_pdf ? <PayslipPdf key={active.payslip_code} slip={active} /> : <Empty>Only a Payroll Admin can view this published payslip.</Empty>}
@@ -178,12 +173,15 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
         <Field label="What is wrong with this payslip?" value={reason} maxLength={500} onChange={e => setReason(e.target.value)} required />
         <div className="flex justify-end gap-2"><Button variant="secondary" onClick={() => setMode("preview")}>Cancel</Button><Button variant="danger" disabled={reason.trim().length < 3 || action.busy} onClick={() => setStatus("rejectPayslip", active, { rejection_reason: reason.trim() }, `${slipName(active)}'s payslip rejected.`, "rejected")}>Reject payslip</Button></div>
       </div> : <div className="space-y-4">
-        <Field label="Why does it need correcting?" value={reason} maxLength={500} onChange={e => setReason(e.target.value)} />
-        <p className="text-sm text-muted">Save your changes below first, then create the corrected draft. The published payslip stays in place until you publish the new one.</p>
+        <p className="text-sm text-muted">Save your changes below, enter a correction reason and create the corrected draft. Review and approve it before publishing.</p>
         <h3 className="font-semibold">Salary</h3>
         <CompensationForm employee={{ employee_id: active.employee_user_id }} period={active.pay_period} />
         <h3 className="border-t border-line pt-4 font-semibold">Extra pay and deductions this month</h3>
         <MonthlyItems employeeId={active.employee_user_id} period={active.pay_period} fixedPeriod />
+        <div className="border-t border-line pt-4">
+          <Field label="Correction reason (required)" value={reason} maxLength={500} placeholder="e.g. Education allowance added" onChange={e => setReason(e.target.value)} required disabled={action.busy} />
+        </div>
+        {action.error && <Notice error>{action.error}</Notice>}
         <div className="flex flex-wrap justify-end gap-2"><Button variant="secondary" onClick={() => setMode("preview")}>Cancel</Button><Button disabled={action.busy || !reason.trim()} onClick={() => correct(active)}>{action.busy ? "Creating..." : "Create corrected draft"}</Button></div>
       </div>}
     </DocumentPanel>} />
@@ -192,7 +190,6 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
       <ul className="mt-4 max-h-64 divide-y divide-line overflow-y-auto rounded-lg border border-line text-sm">
         {selectedDrafts.map(slip => <li key={slip.payslip_code} className="flex justify-between gap-3 px-3 py-2"><span className="font-semibold">{slipName(slip)}</span><span className="tabular-nums">{money(slip.net_pay)}</span></li>)}
       </ul>
-      {publishing.error && <div className="mt-4"><Notice error>{publishing.error}</Notice></div>}
       <div className="mt-6 flex justify-end gap-2"><Button variant="secondary" disabled={publishing.busy} onClick={() => setApproving(false)}>Cancel</Button><Button disabled={publishing.busy || !selectedDrafts.length} onClick={approveSelected}>{publishing.busy ? "Approving..." : "Yes, approve"}</Button></div>
     </Modal>}
     {confirming && <Modal title={`Publish ${selected.length} payslip${selected.length === 1 ? "" : "s"}?`} onClose={() => { if (!publishing.busy) setConfirming(false); }}>
@@ -201,7 +198,6 @@ export function ReviewPayslips({ id, onEditing }: { id: string; onEditing: (edit
         <div className="rounded-lg bg-canvas p-4"><dt className="text-xs text-muted">Total net pay</dt><dd className="mt-1 text-xl font-bold tabular-nums">{money(String(selected.reduce((sum, slip) => sum + Math.round(Number(slip.net_pay ?? 0) * 100), 0) / 100))}</dd></div>
       </dl>
       <p className="mt-4 text-sm">Employees will be able to see their payslips in Nucleus. Once published, a payslip can&apos;t be edited; you would need to issue a corrected one.</p>
-      {publishing.error && <div className="mt-4"><Notice error>{publishing.error}</Notice></div>}
       <div className="mt-6 flex justify-end gap-2"><Button variant="secondary" disabled={publishing.busy} onClick={() => setConfirming(false)}>Cancel</Button><Button disabled={publishing.busy} onClick={publish}>{publishing.busy ? "Publishing..." : "Yes, publish"}</Button></div>
     </Modal>}
   </section>;

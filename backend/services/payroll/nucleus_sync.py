@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -14,17 +15,20 @@ from models.payroll.nucleus_sync import PayslipNucleusSync
 from models.payroll.payslips import nc_payslip
 from services.nucleus import NucleusError, nucleus_request
 from services.payroll.audit import record_payroll_event
+from services.payroll.timing import timed_operation
 
 logger = logging.getLogger(__name__)
+METADATA_CONCURRENCY = max(1, min(8, int(os.getenv("PAYROLL_METADATA_CONCURRENCY", "4"))))
 
 
-def queue_publication(db, payslip: nc_payslip) -> None:
+def queue_publication(db, payslip: nc_payslip, *, employee=None) -> None:
     provider = payslip.payslip_storage_provider
     if not ((provider == "s3" and payslip.payslip_s3_object_key)
             or (provider == "google_drive" and payslip.payslip_drive_file_id)):
         raise HTTPException(status_code=409, detail="A private S3 or Google Drive PDF is required for Nucleus publication")
-    employee = db.get(nc_EmployeeDetails, payslip.job_code)
     if employee is None:
+        employee = db.get(nc_EmployeeDetails, payslip.job_code)
+    if employee is None or employee.user_id != payslip.job_code:
         raise HTTPException(status_code=409, detail="Payslip is missing its payroll employee profile")
     if employee.is_demo:
         raise HTTPException(status_code=409, detail="Demo payslips cannot be published to Nucleus")
@@ -139,7 +143,8 @@ def _deliver_one() -> bool:
         row.attempts += 1
         row.last_attempt_at = datetime.now(timezone.utc)
         try:
-            row.nucleus_payslip_code = _submit(row, predecessor)
+            with timed_operation("nucleus_metadata_delivery", attempt=row.attempts):
+                row.nucleus_payslip_code = _submit(row, predecessor)
         except NucleusError as exc:
             row.last_error = str(exc)
             if exc.retryable:
@@ -155,10 +160,24 @@ def _deliver_one() -> bool:
         return True
 
 
-async def run_publication_sync(stop: asyncio.Event) -> None:
+async def _drain_delivery_queue(stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
+            if not await asyncio.to_thread(_deliver_one):
+                return
+        except Exception:
+            logger.exception("Payroll publication sync iteration failed")
+            return
+
+
+async def run_publication_sync(stop: asyncio.Event) -> None:
+    """Drain active deliveries concurrently and use a single idle poll."""
+    while not stop.is_set():
+        try:
+            # Use the first delivery as the queue probe. Spin up concurrent
+            # drainers only when there is work, avoiding four idle DB queries.
             if await asyncio.to_thread(_deliver_one):
+                await asyncio.gather(*(_drain_delivery_queue(stop) for _ in range(METADATA_CONCURRENCY)))
                 continue
         except Exception:
             logger.exception("Payroll publication sync iteration failed")

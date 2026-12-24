@@ -54,13 +54,14 @@ def generate_due():
             employees = [row[0] for row in db.query(nc_EmployeeDetails.user_id).filter_by(deleted=False, is_demo=False).all()]
             if employees:
                 # The generation request supports a maximum of 1000 employees at a time.
-                result = {"generated_payslip_count": 0, "skipped_employees": []}
+                result = {"generated_payslip_count": 0, "skipped_employees": [], "failed_employees": []}
                 for start in range(0, len(employees), 1000):
                     batch = generate_for_period(db, actor=actor, pay_period=period, employee_user_ids=employees[start:start + 1000])
                     result["generated_payslip_count"] += batch["generated_payslip_count"]
                     result["skipped_employees"].extend(batch["skipped_employees"])
+                    result["failed_employees"].extend(batch["failed_employees"])
             else:
-                result = {"generated_payslip_count": 0, "skipped_employees": []}
+                result = {"generated_payslip_count": 0, "skipped_employees": [], "failed_employees": []}
         schedule.last_result = result
         schedule.last_period = period
         following = date(today.year + (today.month == 12), today.month % 12 + 1, 1)

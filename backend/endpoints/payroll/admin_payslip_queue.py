@@ -81,6 +81,7 @@ def getAdminPayslips(
     payroll_run_code: UUID = Query(...),
     lifecycle_status: str | None = Query(default=None, pattern=r"^(draft|reviewed|rejected|published)$"),
     include_history: bool = Query(default=False),
+    employee_user_id: UUID | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
 ):
@@ -92,6 +93,8 @@ def getAdminPayslips(
         raise HTTPException(status_code=404, detail="Payroll run not found")
     latest_version_filter = latest_payslip_version_filter()
     queue_filter = [] if include_history else [latest_version_filter]
+    if employee_user_id is not None:
+        queue_filter.append(nc_payslip.job_code == employee_user_id)
     status_counts = dict(
         db.query(nc_payslip.lifecycle_status, func.count(nc_payslip.payslip_code))
         .filter(nc_payslip.payroll_run_code == payroll_run_code, *queue_filter)

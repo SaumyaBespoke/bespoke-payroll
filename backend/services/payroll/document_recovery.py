@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from models.payroll.payslips import nc_payslip
 from services.payroll.audit import record_payroll_event
+from services.payroll.document_cache import preview_cache
 from services.payroll.payslip_documents import stored_ref_from_payslip
 from services.payroll.pdf_generation import generate_payslip_pdf, delete_generated_payslip
 from services.payroll.storage import (
@@ -27,6 +28,7 @@ def recover_published_payslip(db, *, payslip_code, actor):
         ref = stored_ref_from_payslip(slip)
         if ref is None:
             raise HTTPException(409, "No original storage reference is available to restore")
+        preview_cache.invalidate(ref)
         store = get_payslip_document_store(provider=ref.provider)
         if ref.provider == PROVIDER_GOOGLE_DRIVE:
             # A new file ID would invalidate metadata already sent to Nucleus.

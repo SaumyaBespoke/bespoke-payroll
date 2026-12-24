@@ -2,7 +2,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { signOut } from "next-auth/react";
-import { Shell, navigation, type Section } from "./shell";
+import { Shell, type Section } from "./shell";
+import { workspacePaths, workspaceSection } from "../lib/workspace-routes";
 import { Login } from "./login";
 import { Dashboard } from "../features/dashboard";
 import { Employees } from "../features/employees";
@@ -11,9 +12,7 @@ import { Audit } from "../features/audit";
 import { AnnualTax } from "../features/tax";
 import { SettingsPage } from "../features/settings";
 
-function validSection(value: string | null | undefined): Section {
-  return navigation.find(item => item.id === value)?.id ?? "dashboard";
-}
+const PAY_PERIOD_KEY = "bespoke-payroll.pay-period";
 
 export function Workspace({
   authenticated: initialAuth,
@@ -31,7 +30,7 @@ export function Workspace({
   displayName: string | null;
   expiresAt: number | null;
   loginError: boolean;
-  initialSection?: string;
+  initialSection?: Section;
   initialRun?: string;
 }) {
   const [authenticated, setAuthenticated] = useState(initialAuth);
@@ -48,18 +47,34 @@ export function Workspace({
         },
       }),
   );
-  const [section, setSection] = useState<Section>(() => validSection(initialSection));
+  const [section, setSection] = useState<Section>(initialSection ?? "dashboard");
   const [run, setRun] = useState<string | undefined>(initialSection === "runs" && typeof initialRun === "string" ? initialRun : undefined);
+  const [payPeriod, setPayPeriod] = useState<string>();
+  const [payPeriodRestored, setPayPeriodRestored] = useState(false);
   const [employeeSearch, setEmployeeSearch] = useState("");
   const [sessionError, setSessionError] = useState("");
   const channelRef = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     function restoreSection() {
-      const params = new URLSearchParams(window.location.search);
-      const next = validSection(params.get("section"));
+      const url = new URL(window.location.href);
+      const next = workspaceSection(url.pathname) ?? "dashboard";
       setSection(next);
-      setRun(next === "runs" ? params.get("run") ?? undefined : undefined);
+      const runCode = next === "runs" ? url.searchParams.get("run") ?? undefined : undefined;
+      setRun(runCode);
+      if (next === "runs") {
+        const legacyPeriod = url.searchParams.get("period");
+        if (legacyPeriod) {
+          window.sessionStorage.setItem(PAY_PERIOD_KEY, legacyPeriod);
+          url.searchParams.delete("period");
+          url.searchParams.delete("run");
+          window.history.replaceState(window.history.state, "", url);
+          setRun(undefined);
+        }
+        setPayPeriod(legacyPeriod ?? (runCode ? undefined : window.sessionStorage.getItem(PAY_PERIOD_KEY) ?? undefined));
+      }
+      setPayPeriodRestored(true);
     }
+    restoreSection();
     window.addEventListener("popstate", restoreSection);
     return () => window.removeEventListener("popstate", restoreSection);
   }, []);
@@ -107,14 +122,26 @@ export function Workspace({
     setEmployeeSearch(search);
     const url = new URL(window.location.href);
     url.searchParams.delete("error");
-    if (section === "dashboard") url.searchParams.delete("section");
-    else url.searchParams.set("section", section);
+    url.pathname = workspacePaths[section];
+    url.searchParams.delete("section");
     if (section === "runs" && run) url.searchParams.set("run", run);
     else url.searchParams.delete("run");
+    url.searchParams.delete("period");
+    if (section === "runs") setPayPeriod(run ? undefined : window.sessionStorage.getItem(PAY_PERIOD_KEY) ?? undefined);
     if (url.href !== window.location.href) window.history.pushState(null, "", url);
     setSection(section);
     setRun(run);
     window.scrollTo(0, 0);
+  }
+  function selectPayPeriod(period: string) {
+    const url = new URL(window.location.href);
+    window.sessionStorage.setItem(PAY_PERIOD_KEY, period);
+    if (url.searchParams.has("run")) {
+      url.searchParams.delete("run");
+      window.history.replaceState(window.history.state, "", url);
+    }
+    setPayPeriod(period);
+    setRun(undefined);
   }
   async function logout() {
     try {
@@ -128,7 +155,9 @@ export function Workspace({
       setAuthenticated(false);
       setSection("dashboard");
       setRun(undefined);
-      window.history.replaceState(null, "", window.location.pathname);
+      setPayPeriod(undefined);
+      window.sessionStorage.removeItem(PAY_PERIOD_KEY);
+      window.history.replaceState(null, "", "/");
     } catch {
       setSessionError("Could not sign out. Please try again.");
     }
@@ -150,7 +179,7 @@ export function Workspace({
         )}
         {section === "dashboard" && <Dashboard navigate={navigate} />}
         {section === "employees" && <Employees key={employeeSearch} initialSearch={employeeSearch} />}
-        {section === "runs" && <Runs key={run ?? "runs"} initialRun={run} onSetup={person => navigate(["tax_statement_required", "tax_policy_required"].includes(person.status) ? "tax" : "employees", undefined, person.employee_code)} />}
+        {section === "runs" && payPeriodRestored && <Runs key={run ?? "runs"} initialRun={run} selectedPeriod={payPeriod} onPeriodChange={selectPayPeriod} onSetup={person => navigate(["tax_statement_required", "tax_policy_required"].includes(person.status) ? "tax" : "employees", undefined, person.employee_code)} />}
         {section === "tax" && <AnnualTax key={employeeSearch} initialSearch={employeeSearch} />}
         {section === "audit" && <Audit />}
         {section === "settings" && <SettingsPage />}

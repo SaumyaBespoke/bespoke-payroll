@@ -36,6 +36,18 @@ export type PayrollReadiness = {
   status: string;
   reason: string | null;
 };
+export type GenerationIssue = { employee_user_id: string; reason: string };
+export type GenerationResult = {
+  failed_employees?: GenerationIssue[];
+};
+export type GenerationJob = {
+  job_id: string;
+  status: "queued" | "completed" | "failed";
+  employee_user_ids: string[];
+  generated_employee_ids: string[];
+  payment_date: string;
+  result: GenerationResult | null;
+};
 export type PayrollReadinessResponse = {
   pay_period: string;
   employees: PayrollReadiness[];

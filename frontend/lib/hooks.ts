@@ -9,10 +9,12 @@ export function useQuery<T>(
   deps: unknown[],
   namespace: string,
   poll?: (data: T | undefined) => number | false,
+  enabled = true,
+  staleTime?: number,
 ) {
   const client = useQueryClient();
   const queryKey = ["payroll", namespace, ...deps];
-  const result = useTanStackQuery({ queryKey, queryFn: load, refetchInterval: poll ? (query) => poll(query.state.data) : false });
+  const result = useTanStackQuery({ queryKey, queryFn: load, enabled, ...(staleTime === undefined ? {} : { staleTime }), refetchInterval: poll ? (query) => poll(query.state.data) : false });
   return {
     data: result.data,
     loading: result.isPending,

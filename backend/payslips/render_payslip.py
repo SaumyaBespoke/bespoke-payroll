@@ -7,6 +7,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.async_api import async_playwright
+from services.payroll.document_pipeline import PDF_CONCURRENCY
 import asyncio
 import atexit
 from threading import Lock, Thread
@@ -18,6 +19,10 @@ LOGO_PATH = TEMPLATES_DIR / "logo.jpeg"
 
 
 MONEY = Decimal("0.01")
+TEMPLATE_ENV = Environment(
+    loader=FileSystemLoader(str(TEMPLATES_DIR)),
+    autoescape=select_autoescape(["html", "xml"]),
+)
 
 
 def _as_decimal(value: Any) -> Decimal:
@@ -81,11 +86,7 @@ def render_template(template_name: str, context: dict) -> str:
         encoded = base64.b64encode(LOGO_PATH.read_bytes()).decode("ascii")
         logo_uri = f"data:image/jpeg;base64,{encoded}"
     render_context = {**context, "logo_uri": logo_uri}
-    env = Environment(
-        loader=FileSystemLoader(str(TEMPLATES_DIR)),
-        autoescape=select_autoescape(["html", "xml"]),
-    )
-    template = env.get_template(template_name)
+    template = TEMPLATE_ENV.get_template(template_name)
     return template.render(**render_context)
 
 
@@ -103,7 +104,7 @@ class PdfRenderer:
         self.playwright = None
         self.browser = None
         self.browser_lock = asyncio.Lock()
-        self.pages = asyncio.Semaphore(max(1, min(16, int(os.getenv("PAYROLL_PDF_CONCURRENCY", "4")))))
+        self.pages = asyncio.Semaphore(PDF_CONCURRENCY)
         self.thread.start()
 
     async def get_browser(self):

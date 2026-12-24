@@ -458,7 +458,7 @@ def preview_annual_tax_statement(tax_computation_code: UUID = Query(...), curren
         raise HTTPException(404, "Annual tax calculation not found")
     filename = f"annual-tax-{computation.tax_year}.pdf"
     if computation.lifecycle_status == "published":
-        return serve_tax_statement(computation.statement_file_path, filename=filename)
+        return serve_tax_statement(computation.statement_file_path, filename=filename, preview=True)
     employee = db.get(nc_EmployeeDetails, computation.employee_user_id)
     if not employee:
         raise HTTPException(404, "Employee not found")

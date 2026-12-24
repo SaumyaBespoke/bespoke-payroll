@@ -1,32 +1,22 @@
-import { headers } from "next/headers";
-import { NextRequest } from "next/server";
-import { authConfigured, googleConfigured, payrollSession } from "../lib/auth";
-import { Workspace } from "../components/workspace";
+import { redirect } from "next/navigation";
+import { PayrollPage, type PayrollSearchParams } from "../components/payroll-page";
+import { workspacePaths } from "../lib/workspace-routes";
+import type { Section } from "../components/shell";
 
 export const dynamic = "force-dynamic";
 
-export default async function Home({
-  searchParams,
-}: {
-  searchParams: Promise<{ error?: string; section?: string; run?: string }>;
-}) {
-  const request = new NextRequest(
-    process.env.NEXTAUTH_URL || "http://localhost:3001",
-    { headers: await headers() },
-  );
-  const session = await payrollSession(request);
-  const { error, section, run } = await searchParams;
-  return (
-    <Workspace
-      key={session?.displayName ?? "session"}
-      authenticated={Boolean(session)}
-      configured={authConfigured()}
-      googleConfigured={googleConfigured()}
-      displayName={session?.displayName ?? null}
-      expiresAt={session?.expiresAt ?? null}
-      loginError={Boolean(error)}
-      initialSection={section}
-      initialRun={run}
-    />
-  );
+export default async function Home({ searchParams }: { searchParams: Promise<PayrollSearchParams> }) {
+  const params = await searchParams;
+  const legacy = params.section;
+  if (legacy && Object.hasOwn(workspacePaths, legacy)) {
+    const section = legacy as Section;
+    const query = new URLSearchParams();
+    if (section === "runs") {
+      if (typeof params.run === "string") query.set("run", params.run);
+      if (typeof params.period === "string") query.set("period", params.period);
+    }
+    if (typeof params.error === "string") query.set("error", params.error);
+    redirect(workspacePaths[section] + (query.size ? `?${query}` : ""));
+  }
+  return <PayrollPage params={params} />;
 }

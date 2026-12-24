@@ -23,6 +23,7 @@ const readRoutes = new Set([
   "downloadAdminPayslip",
   "orchestration/payroll",
   "orchestration/payroll/readiness",
+  "orchestration/payroll/generation",
   "payroll/schedule",
 ]);
 const writeRoutes = new Set([

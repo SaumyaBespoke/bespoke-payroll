@@ -124,20 +124,28 @@ function TaxWorkspace({ year, setYear, initialSearch }: { initialSearch: string;
   function publish(targets: TaxRow[]) {
     setResults([]);
     action.run(async () => {
+      const started = performance.now();
       const completed: string[] = [];
       const errors: string[] = [];
-      // Bound simultaneous publication requests; the backend shares Chromium
-      // and limits rendering and storage concurrency across all requests.
-      for (let offset = 0; offset < targets.length; offset += 4) {
-        await Promise.all(targets.slice(offset, offset + 4).map(async row => {
+      // Keep publication requests flowing as individual statements finish.
+      // The backend independently limits rendering and uploads.
+      let next = 0;
+      async function publishNext() {
+        while (next < targets.length) {
+          const row = targets[next++];
           try {
             await request("publishAnnualTax", "POST", { tax_computation_code: row.computation!.tax_computation_code });
             completed.push(row.employee.employee_id);
           } catch (error) {
             errors.push(row.employee.full_name + " — " + (error instanceof Error ? error.message : "Publication failed"));
           }
-        }));
+        }
       }
+      await Promise.all(Array.from({ length: Math.min(8, targets.length) }, publishNext));
+      console.info("PAYROLL_TIMING operation=annual_tax_publication_batch", {
+        duration_ms: Math.round(performance.now() - started), selected: targets.length,
+        published: completed.length, failed: errors.length,
+      });
       setSelected(previous => previous.filter(id => !completed.includes(id)));
       await data.refresh(true);
       setResults([`${completed.length} of ${targets.length} statements published.`, ...errors]);
@@ -189,7 +197,7 @@ function TaxWorkspace({ year, setYear, initialSearch }: { initialSearch: string;
         </> : <Button variant="secondary" onClick={() => setMode("preview")}>Back to review</Button>}>
         {mode === "tax" ? <TaxProfileForm key={active.employee.employee_id} employee={active.employee} initialYear={year} onSaved={data.refresh} /> :
         mode === "salary" ? <CompensationForm key={active.employee.employee_id} employee={active.employee} onSaved={data.refresh} /> :
-        active.computation && ["draft","reviewed","published"].includes(active.readiness) ? <RemotePdfPreview key={active.computation.tax_computation_code} path={statementPath(active.computation, active.readiness !== "published")} /> :
+        active.computation && ["draft","reviewed","published"].includes(active.readiness) ? <RemotePdfPreview key={active.computation.tax_computation_code + active.readiness} path={statementPath(active.computation, true)} /> :
         <Empty>{statuses[active.readiness] ?? active.readiness}. Complete the relevant setup before review.</Empty>}
       </DocumentPanel>} />
     </section>
@@ -240,7 +248,7 @@ function PublishedTaxStatements() {
     </>} preview={active && <DocumentPanel title={active.employee_name} subtitle={`Published · ${active.computation.tax_year} · Version ${active.computation.version}`} onClose={() => setActive(undefined)}
       onPrevious={index > 0 ? () => setActive(rows[index - 1]) : undefined} onNext={index < rows.length - 1 ? () => setActive(rows[index + 1]) : undefined}
       actions={<Button variant="ghost" aria-label="Download PDF" onClick={() => action.run(async () => download(await pdf(statementPath(active.computation)), `tax-${active.computation.tax_year}-v${active.computation.version}.pdf`))}><Download size={16}/></Button>}>
-      <RemotePdfPreview key={active.computation.tax_computation_code} path={statementPath(active.computation)} />
+      <RemotePdfPreview key={active.computation.tax_computation_code} path={statementPath(active.computation, true)} />
     </DocumentPanel>} />
   </div>;
 }

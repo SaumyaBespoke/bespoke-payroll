@@ -34,15 +34,21 @@ export async function request<T>(
   if (method !== "GET") window.dispatchEvent(new Event("payroll-data-changed"));
   return result;
 }
-export async function fileUrl(path: string) {
-  const response = await fetch("/api/payroll/" + path, { cache: "no-store" });
+async function fileResponse(path: string, signal?: AbortSignal) {
+  const response = await fetch("/api/payroll/" + path, { cache: "no-store", signal });
   if (!response.ok) {
     if (response.status === 401)
       window.dispatchEvent(new Event("payroll-session-expired"));
     const error = await response.json().catch(() => ({}));
     throw new ApiError(response.status, error.detail || "Unable to retrieve file");
   }
-  return URL.createObjectURL(await response.blob());
+  return response;
+}
+export async function fileUrl(path: string) {
+  return URL.createObjectURL(await (await fileResponse(path)).blob());
+}
+export async function pdfBytes(path: string, signal?: AbortSignal) {
+  return (await fileResponse(path, signal)).arrayBuffer();
 }
 export const pdf = fileUrl;
 export function download(url: string, name: string) {

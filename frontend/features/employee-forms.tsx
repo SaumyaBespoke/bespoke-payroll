@@ -220,7 +220,6 @@ export function CompensationForm({
         return { active, latest: active };
       } catch (e) {
         if (!(e instanceof ApiError && e.status === 404)) throw e;
-        if (period) return { active: null, latest: null };
         const history = await request<{
           compensation_versions: Compensation[];
         }>(
@@ -240,10 +239,17 @@ export function CompensationForm({
     [employee.employee_id, lookupDate],
     "compensation",
   );
+  const saved = load.data?.active ?? load.data?.latest ?? null;
+  const lookupYear = Number(lookupDate.slice(0, 4)) - (Number(lookupDate.slice(5, 7)) < 4 ? 1 : 0);
+  const taxYear = `${lookupYear}-${String(lookupYear + 1).slice(-2)}`;
+  const initialProfile = useQuery(
+    () => request<{ profile: TaxProfile | null }>("getEmployeeTaxProfile?" + query({ employee_id: employee.employee_id, tax_year: taxYear })),
+    [employee.employee_id, taxYear], "employee-tax-profile", undefined,
+    editing && !readOnly && Boolean(load.data) && !saved,
+  );
   if (load.error) return <Notice error>{load.error}</Notice>;
   if (load.loading)
     return <p className="text-sm text-muted">Loading compensation...</p>;
-  const saved = load.data?.active ?? load.data?.latest ?? null;
   if (!editing || readOnly)
     return (
       <div className="space-y-4">
@@ -257,7 +263,7 @@ export function CompensationForm({
                   : "Saved salary version (not effective today)"}
               </span>
               <span className="text-muted">
-                Effective from {String(saved.effective_from)}
+                Effective from {String(saved.effective_from)}{saved.effective_to ? ` until ${String(saved.effective_to)}` : ""}
               </span>
             </div>
             <dl className="grid gap-3 sm:grid-cols-2">
@@ -295,20 +301,22 @@ export function CompensationForm({
       </div>
     );
   return (
+    !saved && initialProfile.loading ? <p className="text-sm text-muted">Loading joining date...</p> :
+    !saved && initialProfile.error ? <><Notice error>{initialProfile.error}</Notice><Button variant="secondary" onClick={() => setEditing(false)}>Cancel</Button></> :
     <CompensationEditor
       employee={employee}
       existing={saved}
       effectiveDate={
-        period
-          ? period + "-01"
-          : saved
-            ? String(saved.effective_from)
-            : month() + "-01"
+        saved
+          ? (period ? period + "-01" : String(saved.effective_from))
+          : initialProfile.data?.profile?.employment_start_date ?? ""
       }
-      onSaved={() => {
+      onSaved={(version) => {
         setEditing(false);
         load.refresh();
-        setSavedMessage("Salary structure saved successfully.");
+        setSavedMessage(version.effective_to
+          ? `Salary saved from ${String(version.effective_from)} through ${String(version.effective_to)}.`
+          : "Salary structure saved successfully.");
         onSaved?.();
       }}
       onCancel={() => setEditing(false)}
@@ -326,7 +334,7 @@ function CompensationEditor({
   employee: Pick<Employee, "employee_id">;
   existing: Compensation | null;
   effectiveDate: string;
-  onSaved: () => void;
+  onSaved: (version: Compensation) => void;
   onCancel?: () => void;
 }) {
   const [values, setValues] = useState<Record<string, string>>(() =>
@@ -347,7 +355,7 @@ function CompensationEditor({
       onSubmit={(e) => {
         e.preventDefault();
         action.run(async () => {
-          await request("createCompensationVersion", "POST", {
+          const result = await request<{ compensation: Compensation }>("createCompensationVersion", "POST", {
             employee_user_id: employee.employee_id,
             effective_from: effective,
             currency_code: "INR",
@@ -360,14 +368,14 @@ function CompensationEditor({
             professional_tax_state: state || null,
             salary_revision_reason: existing ? reason.trim() || null : null,
           });
-          onSaved();
+          onSaved(result.compensation);
         }, "Compensation saved");
       }}
     >
       <p className="text-sm text-muted">
         {existing
-          ? "Edit the saved salary structure. Before any payslip uses this version, you can save changes with the same effective date. For later revisions select a new month."
-          : "Set the employee's initial salary structure."}
+          ? "The effective date is when this salary starts applying. Choose a date before the first saved version to add missing earlier salary, or a later month for a revision. A salary version already used on a payslip requires a correction."
+          : "Enter the approved salary and the date it first applies."}
       </p>
       <Field
         label="Effective from"

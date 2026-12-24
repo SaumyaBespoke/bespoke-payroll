@@ -28,6 +28,32 @@ from schemas.payroll.compensation import (
 router = APIRouter()
 
 
+def _refresh_salary_tax_drafts(db, *, employee, compensation, actor):
+    """Refresh configured tax years covered by the saved salary version."""
+    profiles = db.query(nc_employee_tax_profile).filter_by(
+        employee_user_id=employee.user_id, lifecycle_status="approved",
+    ).all()
+    years = [profile.tax_year for profile in profiles]
+    if not years:
+        # Salary-first setup retains the existing default tax profile, using
+        # the current year for a historical initial salary.
+        period = max(compensation.effective_from.strftime("%Y-%m"), date.today().strftime("%Y-%m"))
+        years = [tax_year_for_period(period)]
+    created = False
+    for year in years:
+        start = date(int(year[:4]), 4, 1)
+        end = date(start.year + 1, 3, 31)
+        if compensation.effective_from > end or (compensation.effective_to and compensation.effective_to < start):
+            continue
+        draft = create_salary_only_tax_draft(
+            db, employee=employee, tax_year=year,
+            as_of_period=max(compensation.effective_from, start).strftime("%Y-%m"),
+            actor_user_id=actor.user_id, trigger="salary_updated",
+        )
+        created = created or draft is not None
+    return created
+
+
 def _validate_effective_date_for_salary_version(db: Session, *, employee_user_id, effective_from: date, has_existing_version: bool):
     """Allow a real joining date only for an employee's first salary version.
 
@@ -42,10 +68,8 @@ def _validate_effective_date_for_salary_version(db: Session, *, employee_user_id
             status_code=422,
             detail="Later salary revisions must be effective from the first day of a payroll month",
         )
-    tax_year = tax_year_for_period(effective_from.strftime("%Y-%m"))
     profile = db.query(nc_employee_tax_profile.tax_profile_code).filter(
         nc_employee_tax_profile.employee_user_id == employee_user_id,
-        nc_employee_tax_profile.tax_year == tax_year,
         nc_employee_tax_profile.lifecycle_status == "approved",
         nc_employee_tax_profile.employment_start_date == effective_from,
     ).first()
@@ -90,7 +114,7 @@ def createCompensationVersion(
     current_user: dict = Depends(security.get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Create a future/current compensation version without overwriting salary history."""
+    """Create a compensation version and preserve effective-dated salary history."""
     payroll_admin = require_active_payroll_admin(current_user, db)
 
     employee = (
@@ -124,27 +148,26 @@ def createCompensationVersion(
     if compensation_request.professional_tax > 0 and not compensation_request.professional_tax_state:
         raise HTTPException(status_code=422, detail="Professional tax state is required when Professional Tax is greater than zero")
 
-    latest_compensation = (
+    versions = (
         db.query(nc_CompensationDetails)
         .filter(
             nc_CompensationDetails.job_code == employee.job_code,
             or_(nc_CompensationDetails.deleted.is_(False), nc_CompensationDetails.deleted.is_(None)),
+            nc_CompensationDetails.effective_from.isnot(None),
         )
         .order_by(nc_CompensationDetails.effective_from.desc())
         .with_for_update()
-        .first()
+        .all()
     )
-    same_effective_date = (
-        legacy_compensation is None and latest_compensation is not None
-        and latest_compensation.effective_from == compensation_request.effective_from
-    )
-    if same_effective_date and db.query(nc_payslip.payslip_code).filter(
-        nc_payslip.compensation_code == latest_compensation.tid
+    latest_compensation = versions[0] if versions else None
+    earliest_compensation = versions[-1] if versions else None
+    same_effective_date = next((version for version in versions
+        if version.effective_from == compensation_request.effective_from), None)
+    if legacy_compensation is None and same_effective_date is not None and db.query(nc_payslip.payslip_code).filter(
+        nc_payslip.compensation_code == same_effective_date.tid
     ).first() is not None:
         raise HTTPException(status_code=409, detail="This salary version has been used in a payslip. Create a later effective salary version or correct the payslip.")
-    editable_compensation = legacy_compensation if legacy_compensation is not None else (
-        latest_compensation if same_effective_date else None
-    )
+    editable_compensation = legacy_compensation or same_effective_date
 
     # Legacy rows predate effective salary versions. The first Payroll Admin
     # save adopts that row as the initial version instead of forcing manual SQL.
@@ -170,7 +193,8 @@ def createCompensationVersion(
         # from a published annual tax computation when the policy is active.
         compensation.tds = Decimal("0")
         compensation.effective_from = compensation_request.effective_from
-        compensation.effective_to = None
+        if legacy_compensation is not None:
+            compensation.effective_to = None
         compensation.annual_ctc = compensation_request.annual_ctc
         compensation.currency_code = compensation_request.currency_code
         compensation.pf_applicable = compensation_request.pf_applicable
@@ -187,14 +211,7 @@ def createCompensationVersion(
         compensation.updated_by = payroll_admin.user_id
         compensation.update_time = datetime.now(timezone.utc)
         try:
-            automatic_tax_draft = create_salary_only_tax_draft(
-                db,
-                employee=employee,
-                tax_year=tax_year_for_period(compensation_request.effective_from.strftime("%Y-%m")),
-                as_of_period=compensation_request.effective_from.strftime("%Y-%m"),
-                actor_user_id=payroll_admin.user_id,
-                trigger="salary_updated",
-            )
+            automatic_tax_draft = _refresh_salary_tax_drafts(db, employee=employee, compensation=compensation, actor=payroll_admin)
             record_payroll_event(
                 db,
                 actor_user_id=payroll_admin.user_id,
@@ -213,19 +230,20 @@ def createCompensationVersion(
             compensation=_compensation_item(compensation, employee.user_id),
         )
 
+    historical = earliest_compensation is not None and compensation_request.effective_from < earliest_compensation.effective_from
     _validate_effective_date_for_salary_version(
         db,
         employee_user_id=employee.user_id,
         effective_from=compensation_request.effective_from,
-        has_existing_version=latest_compensation is not None,
+        has_existing_version=latest_compensation is not None and not historical,
     )
-    if latest_compensation and compensation_request.effective_from <= latest_compensation.effective_from:
-        raise HTTPException(
-            status_code=409,
-            detail="New compensation must start after the latest compensation version",
-        )
+    if latest_compensation and compensation_request.effective_from <= latest_compensation.effective_from and not historical:
+        raise HTTPException(409, "A salary version already covers this date. Use its effective start date or add a later revision.")
 
-    if latest_compensation and (
+    # A historical setup ends immediately before the first saved salary version.
+    # Closing a later version here would change existing payslip history.
+    effective_to = earliest_compensation.effective_from - timedelta(days=1) if historical else None
+    if not historical and latest_compensation and (
         latest_compensation.effective_to is None
         or latest_compensation.effective_to >= compensation_request.effective_from
     ):
@@ -247,6 +265,7 @@ def createCompensationVersion(
         # accept a manually configured TDS value.
         tds=Decimal("0"),
         effective_from=compensation_request.effective_from,
+        effective_to=effective_to,
         annual_ctc=compensation_request.annual_ctc,
         currency_code=compensation_request.currency_code,
         pf_applicable=compensation_request.pf_applicable,
@@ -265,20 +284,14 @@ def createCompensationVersion(
     try:
         db.add(compensation)
         db.flush()
-        automatic_tax_draft = create_salary_only_tax_draft(
-            db,
-            employee=employee,
-            tax_year=tax_year_for_period(compensation_request.effective_from.strftime("%Y-%m")),
-            as_of_period=compensation_request.effective_from.strftime("%Y-%m"),
-            actor_user_id=payroll_admin.user_id,
-            trigger="salary_updated",
-        )
+        automatic_tax_draft = _refresh_salary_tax_drafts(db, employee=employee, compensation=compensation, actor=payroll_admin)
         record_payroll_event(
             db,
             actor_user_id=payroll_admin.user_id,
             action="compensation_version_created",
             employee_user_id=employee.user_id,
-            details={"effective_from": compensation_request.effective_from.isoformat()},
+            details={"effective_from": compensation_request.effective_from.isoformat(),
+                     "effective_to": effective_to.isoformat() if effective_to else None},
         )
         db.commit()
         db.refresh(compensation)

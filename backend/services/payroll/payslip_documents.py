@@ -22,6 +22,8 @@ Historical Drive documents remain resolvable when the default provider is
 
 from __future__ import annotations
 
+from contextlib import closing
+
 import logging
 from pathlib import Path
 
@@ -29,8 +31,11 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse, Response
 
 from services.payroll.pdf_generation import delete_generated_payslip, generate_payslip_pdf
-from services.payroll.document_pipeline import upload_slots
+from services.payroll.document_pipeline import UPLOAD_CONCURRENCY, completed_document_jobs, upload_slots
+from services.payroll.document_cache import preview_cache
+from services.payroll.timing import timed_operation
 from services.payroll.storage import (
+    PROJECT_ROOT,
     PROVIDER_GOOGLE_DRIVE,
     PROVIDER_LOCAL,
     PROVIDER_S3,
@@ -157,13 +162,15 @@ def generate_and_store_payslip_pdf(*, snapshot: dict, pay_period: str, employee_
         if document_store.provider == PROVIDER_LOCAL:
             document_store.verify_local_path(local_path)
             return StoredPayslipDocument(provider=PROVIDER_LOCAL, local_path=local_path)
-        with upload_slots:
+        with upload_slots, timed_operation("monthly_pdf_upload", period=pay_period, provider=document_store.provider):
             uploaded = document_store.upload_from_path(local_path, year=pay_period.split("-", 1)[0],
                 employee_code=str(employee_code), pay_period=pay_period, version=version, payslip_code=payslip_code)
         if uploaded.provider == PROVIDER_S3 and not uploaded.s3_object_key:
             raise PayslipDocumentStorageError("Payslip PDF could not be stored")
         if uploaded.provider == PROVIDER_GOOGLE_DRIVE and not uploaded.drive_file_id:
             raise PayslipDocumentStorageError("Payslip PDF could not be stored")
+        if store is None:
+            preview_cache.remember_file(uploaded, PROJECT_ROOT / local_path)
         return uploaded
     except Exception:
         if uploaded is not None:
@@ -235,6 +242,7 @@ def delete_stored_payslip_document(stored: StoredPayslipDocument | None, *, stor
     """Best-effort cleanup after a failed database commit."""
     if stored is None:
         return
+    preview_cache.invalidate(stored)
     if store is None:
         from services.payroll.storage.reconciliation import cleanup_failed_document
         cleanup_failed_document(stored)
@@ -253,13 +261,7 @@ def delete_stored_payslip_document(stored: StoredPayslipDocument | None, *, stor
         )
 
 
-def load_payslip_document(
-    payslip,
-    *,
-    unavailable_detail: str = "Payslip PDF is unavailable",
-    store=None,
-) -> ResolvedPayslipDocument:
-    """Load a private PDF for download or publication verification."""
+def _document_reference(payslip, unavailable_detail):
     try:
         ref = stored_ref_from_payslip(payslip)
     except PayslipDocumentStorageError as exc:
@@ -269,15 +271,21 @@ def load_payslip_document(
     filename = f"{getattr(payslip, 'payslip_name', None) or 'payslip'}.pdf"
     if not filename.lower().endswith(".pdf"):
         filename = f"{filename}.pdf"
+    return ref, filename
+
+
+def _load_document_reference(ref, filename, *, unavailable_detail, store=None, use_preview_cache=False):
     try:
-        document_store = store or get_payslip_document_store(provider=ref.provider)
-    except PayslipDocumentStorageConfigError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Payslip PDF storage is temporarily unavailable",
-        ) from exc
-    try:
-        return document_store.resolve(ref, filename=filename)
+        def resolve():
+            # Defer client creation until a cache miss or a fresh download.
+            document_store = store or get_payslip_document_store(provider=ref.provider)
+            with timed_operation("monthly_pdf_retrieval", provider=ref.provider):
+                return document_store.resolve(ref, filename=filename)
+
+        if use_preview_cache and ref.provider != PROVIDER_LOCAL and store is None:
+            content = preview_cache.load(ref, lambda: resolve().content)
+            return ResolvedPayslipDocument(filename=filename, content=content)
+        return resolve()
     except PayslipDocumentStorageConfigError as exc:
         raise HTTPException(
             status_code=503,
@@ -293,18 +301,45 @@ def load_payslip_document(
         raise HTTPException(status_code=409, detail=unavailable_detail) from exc
 
 
+def load_payslip_document(
+    payslip, *, unavailable_detail="Payslip PDF is unavailable", store=None, use_preview_cache=False,
+) -> ResolvedPayslipDocument:
+    """Load a private PDF for download, preview or publication verification."""
+    ref, filename = _document_reference(payslip, unavailable_detail)
+    return _load_document_reference(ref, filename, unavailable_detail=unavailable_detail,
+                                    store=store, use_preview_cache=use_preview_cache)
+
+
+def _verify_document_reference(*, ref, filename, unavailable_detail, store=None):
+    # Share the cloud I/O capacity with uploads. Publication always checks
+    # actual storage, including PDF readability, even when a preview is cached.
+    with upload_slots:
+        document = _load_document_reference(ref, filename, unavailable_detail=unavailable_detail, store=store)
+    if store is None and document.content is not None:
+        # Use the freshly verified bytes for later previews; verification
+        # itself always performs a fresh storage read.
+        preview_cache.put(ref, document.content)
+
+
 def verify_payslip_document_available(
-    payslip,
-    *,
-    unavailable_detail: str = "Payslip PDF is unavailable",
-    store=None,
+    payslip, *, unavailable_detail="Payslip PDF is unavailable", store=None,
 ) -> None:
-    """Publication gate: the stored PDF must exist and be readable."""
-    load_payslip_document(
-        payslip,
-        unavailable_detail=unavailable_detail,
-        store=store,
-    )
+    ref, filename = _document_reference(payslip, unavailable_detail)
+    _verify_document_reference(ref=ref, filename=filename, unavailable_detail=unavailable_detail, store=store)
+
+
+def verify_payslip_documents_available(payslips, *, unavailable_detail):
+    # Resolve ORM values on the database thread. Workers only read storage.
+    jobs = []
+    for payslip in payslips:
+        ref, filename = _document_reference(payslip, unavailable_detail)
+        jobs.append((None, {"ref": ref, "filename": filename, "unavailable_detail": unavailable_detail}))
+
+    # A failed check aborts this publication selection. Cancel unscheduled
+    # verification work and let already-running reads finish before returning.
+    with closing(completed_document_jobs(_verify_document_reference, jobs, limit=UPLOAD_CONCURRENCY)) as checks:
+        for _, future in checks:
+            future.result()
 
 
 def serve_payslip_pdf(
@@ -320,6 +355,7 @@ def serve_payslip_pdf(
         payslip,
         unavailable_detail=unavailable_detail,
         store=store,
+        use_preview_cache=inline,
     )
     download_name = filename or document.filename
     headers = {

@@ -1,8 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { Button, Notice } from "./ui";
-import { PdfPreview } from "./pdf-preview";
-import { ApiError, pdf } from "../lib/api";
+import { PdfPreview, loadPdfJs } from "./pdf-preview";
+import { ApiError, pdfBytes } from "../lib/api";
 
 // Side by side from 1024px. Below that the preview covers the screen, so opening a document is
 // always visible instead of appearing underneath the list.
@@ -40,19 +40,23 @@ export function DocumentPanel({ title, subtitle, onClose, onPrevious, onNext, ac
 }
 
 export function RemotePdfPreview({ path, unavailable }: { path: string; unavailable?: ReactNode }) {
-  const [url, setUrl] = useState("");
+  const [document, setDocument] = useState<{ path: string; data: ArrayBuffer; startedAt: number }>();
   const [error, setError] = useState("");
   const [missing, setMissing] = useState(false);
   useEffect(() => {
     let active = true;
-    let objectUrl = "";
-    setUrl("");
+    const controller = new AbortController();
+    const startedAt = performance.now();
+    setDocument(undefined);
     setError("");
     setMissing(false);
-    void pdf(path).then(result => {
-      objectUrl = result;
-      if (active) setUrl(result);
-      else URL.revokeObjectURL(result);
+    // Fetch the private PDF and load the renderer at the same time.
+    void loadPdfJs().catch(() => {});
+    void pdfBytes(path, controller.signal).then(data => {
+      if (active) {
+        console.info("PAYROLL_TIMING operation=pdf_preview_download", { duration_ms: Math.round(performance.now() - startedAt) });
+        setDocument({ path, data, startedAt });
+      }
     }).catch(cause => {
       if (!active) return;
       // The API answers 409 when the record is fine but its stored PDF is not.
@@ -61,11 +65,11 @@ export function RemotePdfPreview({ path, unavailable }: { path: string; unavaila
     });
     return () => {
       active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      controller.abort();
     };
   }, [path]);
   if (missing && unavailable) return <>{unavailable}</>;
   if (error) return <Notice error>{error}</Notice>;
-  if (!url) return <p role="status" className="py-16 text-center text-sm text-muted">Loading document...</p>;
-  return <PdfPreview url={url} />;
+  if (document?.path !== path) return <p role="status" className="py-16 text-center text-sm text-muted">Loading document...</p>;
+  return <PdfPreview data={document.data} startedAt={document.startedAt} />;
 }

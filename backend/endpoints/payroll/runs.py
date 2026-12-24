@@ -26,6 +26,7 @@ from schemas.payroll.runs import (
 )
 from services.payroll.audit import record_payroll_event
 from services.payroll.calculation import calculate_payroll_run
+from services.payroll.orchestration_view import cleanup_finished_generation_jobs
 from services.payroll.workflow import payroll_run_completeness, publish_payroll_run
 from services.payroll.access import require_payslip_workflow_operator
 from services.payroll.payslip_versions import latest_payslip_version_filter
@@ -104,6 +105,8 @@ def calculatePayrollRun(calculation_request: CalculatePayrollRunRequest, current
             detail="Select one or more employees when adding payslips to a published payroll run",
         )
     result = calculate_payroll_run(db, payroll_run=payroll_run, payroll_admin=payroll_admin, calculation_request=calculation_request)
+    if result.generated_payslip_count:
+        cleanup_finished_generation_jobs(db, payroll_run.pay_period)
     return CalculatePayrollRunResponse(
         status="success",
         message="Draft payslips and PDFs generated successfully",
@@ -111,6 +114,7 @@ def calculatePayrollRun(calculation_request: CalculatePayrollRunRequest, current
         pay_period=payroll_run.pay_period,
         generated_payslip_count=result.generated_payslip_count,
         skipped_employees=result.skipped_employees,
+        failed_employees=result.failed_employees,
     )
 
 

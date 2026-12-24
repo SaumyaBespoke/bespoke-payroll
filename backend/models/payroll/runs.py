@@ -1,7 +1,7 @@
 import uuid
 
-from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, String, UniqueConstraint
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import CheckConstraint, Column, Date, DateTime, ForeignKey, Index, String, UniqueConstraint, text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.sql import func
 
 from database import Base
@@ -36,3 +36,23 @@ class nc_payroll_run(Base):
     updated_at = Column(DateTime(timezone=True), nullable=True)
     published_by = Column(UUID(as_uuid=True), ForeignKey("nc_user.user_id"), nullable=True)
     published_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PayrollGenerationJob(Base):
+    """Persistent monthly generation request, claimed by the scheduler worker."""
+
+    __tablename__ = "payroll_generation_job"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued', 'completed', 'failed')", name="ck_payroll_generation_job_status"),
+        Index("uq_payroll_generation_job_active_period", "pay_period", unique=True,
+              postgresql_where=text("status = 'queued'")),
+    )
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    pay_period = Column(String(7), nullable=False, index=True)
+    payment_date = Column(Date, nullable=False)
+    employee_user_ids = Column(JSONB, nullable=False)
+    requested_by = Column(UUID(as_uuid=True), ForeignKey("nc_user.user_id"), nullable=False)
+    status = Column(String(12), nullable=False, default="queued")
+    result = Column(JSONB)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    completed_at = Column(DateTime(timezone=True))

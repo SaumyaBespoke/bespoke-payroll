@@ -1,6 +1,7 @@
 """Payroll run completeness, review, and publication workflow."""
 
 from datetime import datetime, timezone
+from time import perf_counter
 
 from fastapi import HTTPException
 from sqlalchemy import exists
@@ -11,8 +12,9 @@ from models.employeeDetails import nc_EmployeeDetails
 from services.payroll.audit import record_payroll_event
 from services.payroll.calculation import eligible_payroll_employee_query
 from services.payroll.nucleus_sync import queue_publication
-from services.payroll.payslip_documents import verify_payslip_document_available
+from services.payroll.payslip_documents import verify_payslip_documents_available
 from services.payroll.payslip_versions import current_run_payslips_query
+from services.payroll.timing import log_timing, timed_operation
 
 
 def _eligible_employee_users(db):
@@ -71,14 +73,19 @@ def apply_payroll_run_publication(db, *, payroll_run, payroll_admin, payslip_cod
         raise HTTPException(status_code=409, detail="Select only approved current payslips from this payroll run")
     if not payslips_to_publish:
         raise HTTPException(status_code=409, detail="No reviewed payslips are available for publication")
-    for payslip in payslips_to_publish:
-        verify_payslip_document_available(
-            payslip,
+    with timed_operation("monthly_publication_verify_pdfs", count=len(payslips_to_publish)):
+        verify_payslip_documents_available(
+            payslips_to_publish,
             unavailable_detail="A payslip PDF is unavailable for batch publication",
         )
+    employee_ids = {payslip.job_code for payslip in payslips_to_publish}
+    employees = {employee.user_id: employee for employee in db.query(nc_EmployeeDetails).filter(
+        nc_EmployeeDetails.user_id.in_(employee_ids)).all()}
+    if set(employees) != employee_ids:
+        raise HTTPException(409, "A payslip is missing its payroll employee profile")
     published_at = datetime.now(timezone.utc)
     for payslip in payslips_to_publish:
-        queue_publication(db, payslip)
+        queue_publication(db, payslip, employee=employees[payslip.job_code])
         payslip.lifecycle_status = "published"
         payslip.published_by = payroll_admin.user_id
         payslip.published_at = published_at
@@ -118,11 +125,18 @@ def apply_payroll_run_publication(db, *, payroll_run, payroll_admin, payslip_cod
 
 def publish_payroll_run(db, *, payroll_run, payroll_admin, payslip_codes=None) -> tuple[list, datetime]:
     """Publish reviewed payslips and commit for the existing payroll route."""
+    started = perf_counter()
+    published_count = 0
+    status = "failed"
     try:
         published = apply_payroll_run_publication(db, payroll_run=payroll_run, payroll_admin=payroll_admin, payslip_codes=payslip_codes)
         db.commit()
         db.refresh(payroll_run)
-    except SQLAlchemyError:
+        published_count = len(published[0])
+        status = "success"
+    except (HTTPException, SQLAlchemyError):
         db.rollback()
         raise
+    finally:
+        log_timing("monthly_publication_batch", started, published=published_count, status=status)
     return published

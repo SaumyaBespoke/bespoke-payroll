@@ -16,12 +16,14 @@ from sqlalchemy.orm import Session
 import security
 from database import get_db
 from services.payroll.access import require_payslip_workflow_operator, require_active_payroll_admin
+from services.payroll.generation_jobs import enqueue_generation, latest_generation_job
 from services.payroll.document_recovery import recover_published_payslip
 from models.payroll.runs import nc_payroll_run
 from models.payroll.payslips import nc_payslip
 from schemas.payroll.runs import CalculatePayrollRunRequest
 from services.payroll.calculation import calculate_payroll_run, eligible_payroll_employee_query, resolve_payroll_readiness
 from models.employeeDetails import nc_EmployeeDetails
+from services.payroll.storage.coordination import generation_in_progress
 from services.payroll.payslip_versions import has_newer_payslip_version
 from services.payroll.orchestration_view import OPEN_RUN_STATES, approve_and_publish, generate_for_period, orchestration_snapshot
 
@@ -31,6 +33,7 @@ router = APIRouter()
 class GenerateRequest(BaseModel):
     pay_period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     payment_date: Optional[date] = None
+    background: bool = False
     employee_user_ids: Optional[list[UUID]] = Field(default=None, min_length=1, max_length=1000)
 
     @field_validator("pay_period")
@@ -83,6 +86,19 @@ def payroll_readiness(
     return {"pay_period": pay_period, "employees": rows, "ready_count": len(ready_ids), "can_generate": run is None or run.lifecycle_status in OPEN_RUN_STATES}
 
 
+@router.get("/orchestration/payroll/generation")
+def payroll_generation_progress(
+    pay_period: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    current_user: dict = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    require_payslip_workflow_operator(current_user, db)
+    run = db.query(nc_payroll_run).filter_by(pay_period=pay_period).first()
+    return {"payroll_run_code": str(run.payroll_run_code) if run else None,
+            "generation_in_progress": bool(run and generation_in_progress(db, run.payroll_run_code)),
+            "generation_job": latest_generation_job(db, pay_period)}
+
+
 @router.post("/orchestration/payroll/generate")
 def payroll_orchestration_generate(
     body: GenerateRequest,
@@ -91,6 +107,9 @@ def payroll_orchestration_generate(
 ):
     """Step 1: create the month's run if needed and generate draft payslip PDFs."""
     actor = require_payslip_workflow_operator(current_user, db)
+    if body.background:
+        return enqueue_generation(db, actor=actor, pay_period=body.pay_period, payment_date=body.payment_date,
+                                  employee_user_ids=body.employee_user_ids)
     return generate_for_period(db, actor=actor, pay_period=body.pay_period, payment_date=body.payment_date,
                                employee_user_ids=body.employee_user_ids)
 
@@ -130,7 +149,10 @@ def regenerate_draft(payslip_code: UUID, body: RegenerateRequest | None = None, 
     request = CalculatePayrollRunRequest(payroll_run_code=run.payroll_run_code,
         employee_user_ids=[source.job_code], payment_date=(body.payment_date if body and body.payment_date else source.payment_date))
     result = calculate_payroll_run(db, payroll_run=run, payroll_admin=actor, calculation_request=request, replacement=source, correction_reason=reason or None)
-    return {"generated_payslip_count": result.generated_payslip_count, "skipped_employees": result.skipped_employees}
+    if result.failed_employees:
+        raise HTTPException(503, result.failed_employees[0]["reason"])
+    return {"generated_payslip_count": result.generated_payslip_count, "skipped_employees": result.skipped_employees,
+            "failed_employees": result.failed_employees}
 
 
 @router.post("/payslips/{payslip_code}/recover-pdf")

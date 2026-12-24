@@ -13,6 +13,8 @@ generation, and publication checks stay identical.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from uuid import UUID
+import logging
 
 from fastapi import HTTPException
 from sqlalchemy import func
@@ -21,7 +23,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from models.payroll.audit import nc_payroll_audit_event
 from models.payroll.payslip_lines import nc_payslip_line
 from models.payroll.payslips import nc_payslip
-from models.payroll.runs import nc_payroll_run
+from models.payroll.runs import PayrollGenerationJob, nc_payroll_run
 from models.user import nc_user
 from models.employeeDetails import nc_EmployeeDetails
 from schemas.payroll.runs import CalculatePayrollRunRequest
@@ -198,7 +200,60 @@ def _sheet_amounts(payslip, **components) -> dict:
     return {**{key: mask_amount(value) for key, value in amounts.items()}, "amounts_masked": True}
 
 
-def generate_for_period(db, *, actor, pay_period: str, payment_date=None, employee_user_ids=None) -> dict:
+def prune_finished_generation_jobs(db, pay_period=None):
+    """Retain only unresolved, retryable failures from finished requests."""
+    query = db.query(PayrollGenerationJob).filter(PayrollGenerationJob.status != "queued")
+    if pay_period is not None:
+        query = query.filter(PayrollGenerationJob.pay_period == pay_period)
+    jobs = query.order_by(PayrollGenerationJob.created_at.desc(), PayrollGenerationJob.id.desc()).with_for_update(skip_locked=True).all()
+    failures_by_job = {}
+    ids_by_period = {}
+    for job in jobs:
+        result = job.result or {}
+        failures = result.get("failed_employees") or []
+        if job.status == "failed" and result.get("error"):
+            failures = [{"employee_user_id": employee_id, "reason": result["error"]}
+                        for employee_id in job.employee_user_ids]
+        failures_by_job[job.id] = failures
+        ids_by_period.setdefault(job.pay_period, set()).update(UUID(item["employee_user_id"]) for item in failures)
+
+    generated_by_period = {}
+    for period, ids in ids_by_period.items():
+        generated_by_period[period] = {str(value) for value, in db.query(nc_payslip.job_code).filter(
+            nc_payslip.pay_period == period, nc_payslip.job_code.in_(ids)).distinct().all()} if ids else set()
+
+    removed = 0
+    for job in jobs:
+        # Newest failure for an employee wins. Older retries and employees
+        # who already have a saved draft no longer need an operational record.
+        resolved = generated_by_period[job.pay_period]
+        remaining = []
+        for item in failures_by_job[job.id]:
+            employee_id = item["employee_user_id"]
+            if employee_id not in resolved:
+                remaining.append(item)
+                resolved.add(employee_id)
+        if not remaining:
+            db.delete(job)
+            removed += 1
+        else:
+            job.status = "failed"
+            job.employee_user_ids = [item["employee_user_id"] for item in remaining]
+            job.result = {"failed_employees": remaining}
+    return removed
+
+
+def cleanup_finished_generation_jobs(db, pay_period=None):
+    """Clean retry records after independently committed payroll work."""
+    try:
+        prune_finished_generation_jobs(db, pay_period)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logging.getLogger(__name__).warning("Generation job cleanup failed; will retry", exc_info=True)
+
+
+def generate_for_period(db, *, actor, pay_period: str, payment_date=None, employee_user_ids=None, cleanup_retry_jobs=True) -> dict:
     """Create the month's run if needed, then generate draft payslips + PDFs."""
     payment_date = resolve_payment_date(pay_period, payment_date)
     run = db.query(nc_payroll_run).filter(nc_payroll_run.pay_period == pay_period).with_for_update().first()
@@ -223,23 +278,28 @@ def generate_for_period(db, *, actor, pay_period: str, payment_date=None, employ
     if run.lifecycle_status not in OPEN_RUN_STATES:
         raise HTTPException(status_code=409, detail="This payroll run cannot accept payslips")
 
-    existing = {row[0] for row in db.query(nc_payslip.job_code).filter(
-        nc_payslip.payroll_run_code == run.payroll_run_code).all()}
-    missing = [u.user_id for u in _eligible_employees(db) if u.user_id not in existing]
-    if not missing and employee_user_ids is None:
-        db.rollback()
-        return {"payroll_run_code": str(run.payroll_run_code), "pay_period": run.pay_period,
-                "generated_payslip_count": 0, "skipped_employees": [],
-                "message": "Every eligible employee already has a payslip for this period"}
+    if employee_user_ids is None:
+        existing = {row[0] for row in db.query(nc_payslip.job_code).filter(
+            nc_payslip.payroll_run_code == run.payroll_run_code).all()}
+        missing = [u.user_id for u in _eligible_employees(db) if u.user_id not in existing]
+        if not missing:
+            db.rollback()
+            return {"payroll_run_code": str(run.payroll_run_code), "pay_period": run.pay_period,
+                    "generated_payslip_count": 0, "skipped_employees": [], "failed_employees": [],
+                    "message": "Every eligible employee already has a payslip for this period"}
+        employee_user_ids = missing if existing else None
     request = CalculatePayrollRunRequest(
         payroll_run_code=run.payroll_run_code,
         payment_date=payment_date,
-        employee_user_ids=employee_user_ids if employee_user_ids is not None else (missing if existing else None),
+        employee_user_ids=employee_user_ids,
     )
     result = calculate_payroll_run(db, payroll_run=run, payroll_admin=actor, calculation_request=request)
+    if cleanup_retry_jobs and result.generated_payslip_count:
+        cleanup_finished_generation_jobs(db, pay_period)
     return {"payroll_run_code": str(run.payroll_run_code), "pay_period": run.pay_period,
             "generated_payslip_count": result.generated_payslip_count,
             "skipped_employees": result.skipped_employees,
+            "failed_employees": result.failed_employees,
             "message": "Draft payslips and PDFs generated"}
 
 

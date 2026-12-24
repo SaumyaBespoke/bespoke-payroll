@@ -17,6 +17,8 @@ from services.payroll.storage import (
 )
 from services.payroll.storage.s3 import MissingS3Object
 from services.payroll.document_pipeline import upload_slots
+from services.payroll.document_cache import preview_cache
+from services.payroll.timing import timed_operation
 
 S3_PREFIX = "s3:"
 DRIVE_PREFIX = "gdrive:"
@@ -35,11 +37,13 @@ def store_tax_statement_pdf(*, computation, employee_code: str, local_path: Path
         raise PayslipDocumentStorageError("Invalid annual tax statement storage path")
     filename = f"TAX_STATEMENT_{employee_code}_{computation.tax_year}_v{computation.version}_{uuid4()}.pdf"
     key = f"annual-tax-statements/{computation.tax_year}/{employee_code}/{filename}"
-    with upload_slots:
+    with upload_slots, timed_operation("annual_tax_pdf_upload", tax_year=computation.tax_year, provider=store.provider):
         stored = store.upload_pdf(local_path, key=key)
     if stored.provider == PROVIDER_S3 and stored.s3_object_key:
+        preview_cache.remember_file(stored, local_path)
         return S3_PREFIX + stored.s3_object_key
     if stored.provider == PROVIDER_GOOGLE_DRIVE and stored.drive_file_id:
+        preview_cache.remember_file(stored, local_path)
         return DRIVE_PREFIX + stored.drive_file_id
     raise PayslipDocumentStorageError("Annual tax statement storage reference is unavailable")
 
@@ -59,15 +63,20 @@ def _render_tax_statement(computation, employee_name: str, output_path: Path, *,
         "projected_annual_tax": _money(computation.projected_annual_tax), "tds_deducted_ytd": _money(computation.tds_deducted_ytd),
         "remaining_tds": _money(computation.remaining_tds), "recommended_monthly_tds": _money(computation.recommended_monthly_tds),
     }
-    render_pdf(render_template("annual_tax_statement.html", context), PAYSLIP_ROOT / "templates" / "payslip.css", output_path)
+    with timed_operation("annual_tax_pdf_render", tax_year=computation.tax_year, preview=preview):
+        render_pdf(render_template("annual_tax_statement.html", context), PAYSLIP_ROOT / "templates" / "payslip.css", output_path)
 
 
 def preview_tax_statement_pdf(*, computation, employee_name: str) -> bytes:
     """Render the calculation for admin review, without storing a draft document."""
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "tax-preview.pdf"
-        _render_tax_statement(computation, employee_name, path, preview=True)
-        return path.read_bytes()
+    def render():
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "tax-preview.pdf"
+            _render_tax_statement(computation, employee_name, path, preview=True)
+            return path.read_bytes()
+
+    key = ("annual-tax-preview", str(computation.tax_computation_code), employee_name)
+    return preview_cache.load(key, render)
 
 
 def generate_tax_statement_pdf(*, computation, employee_name: str, employee_code: str) -> str:
@@ -100,6 +109,7 @@ def delete_generated_tax_statement(relative_path: str | None) -> None:
     stored = _cloud_reference(relative_path)
     if stored is None:
         stored = StoredPayslipDocument(PROVIDER_LOCAL, local_path=relative_path)
+    preview_cache.invalidate(stored)
     from services.payroll.storage.reconciliation import cleanup_failed_document
     cleanup_failed_document(stored)
 
@@ -119,20 +129,24 @@ def local_tax_statement_path(locator: str) -> Path:
     return path
 
 
-def serve_tax_statement(locator: str | None, *, filename: str):
+def serve_tax_statement(locator: str | None, *, filename: str, preview: bool = False):
     unavailable = "Annual tax statement is unavailable"
     if not locator:
         raise HTTPException(status_code=409, detail=unavailable)
     stored = _cloud_reference(locator)
     if stored is not None:
         try:
-            store = get_payslip_document_store(provider=stored.provider)
-            document = store.resolve(stored, filename=filename)
+            def resolve():
+                store = get_payslip_document_store(provider=stored.provider)
+                with timed_operation("annual_tax_pdf_retrieval", provider=stored.provider):
+                    return store.resolve(stored, filename=filename).content
+
+            content = preview_cache.load(stored, resolve) if preview else resolve()
         except MissingS3Object as exc:
             raise HTTPException(status_code=409, detail=unavailable) from exc
         except PayslipDocumentStorageError as exc:
             raise HTTPException(status_code=503, detail="Annual tax statement storage is temporarily unavailable") from exc
-        return private_pdf_response(document.content, filename=filename)
+        return private_pdf_response(content, filename=filename)
     try:
         return private_pdf_response(local_tax_statement_path(locator), filename=filename)
     except PayslipDocumentStorageError as exc:

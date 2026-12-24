@@ -12,6 +12,8 @@ from __future__ import annotations
 import io
 import logging
 from pathlib import Path, PurePosixPath
+from threading import local
+from time import monotonic
 from typing import Optional
 
 from google.auth.exceptions import TransportError
@@ -31,6 +33,8 @@ logger = logging.getLogger(__name__)
 _PDF_MIME = "application/pdf"
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 _WRITE_SCOPE = "https://www.googleapis.com/auth/drive"
+_FOLDER_CACHE_SECONDS = 60
+_drive_clients = local()
 
 
 class GoogleDrivePayslipDocumentStore:
@@ -41,7 +45,7 @@ class GoogleDrivePayslipDocumentStore:
     def __init__(self, gateway=None, *, root_folder_id: str | None = None):
         self._gateway = gateway
         self._root_folder_id = root_folder_id
-        self._folder_cache: dict[tuple[str, str], str] = {}
+        self._folder_cache: dict[tuple[str, str], tuple[str, float]] = {}
 
     @property
     def gateway(self):
@@ -97,8 +101,12 @@ class GoogleDrivePayslipDocumentStore:
                 content=content,
             )
         except PayslipDocumentStorageError:
+            if isinstance(self.gateway, GoogleDrivePayslipGateway):
+                self.gateway.folder_cache.clear()
             raise
         except Exception as exc:
+            if isinstance(self.gateway, GoogleDrivePayslipGateway):
+                self.gateway.folder_cache.clear()
             logger.warning("payslip Drive upload failed", exc_info=False)
             raise PayslipDocumentStorageError("Payslip PDF could not be stored") from exc
         stored = StoredPayslipDocument(
@@ -158,13 +166,17 @@ class GoogleDrivePayslipDocumentStore:
 
     def _ensure_child_folder(self, parent_id: str, name: str) -> str:
         key = (parent_id, name)
-        cached = self._folder_cache.get(key)
-        if cached:
-            return cached
+        gateway = self.gateway
+        cache = gateway.folder_cache if isinstance(gateway, GoogleDrivePayslipGateway) else self._folder_cache
+        cached = cache.get(key)
+        if cached and cached[1] > monotonic():
+            return cached[0]
+        if len(cache) >= 256:
+            cache.clear()
         try:
             existing = self.gateway.find_child_folder(parent_id, name)
             if existing:
-                self._folder_cache[key] = existing
+                cache[key] = (existing, monotonic() + _FOLDER_CACHE_SECONDS)
                 return existing
             # Different upload workers may need the same missing folder. Serialize
             # discovery/creation across processes, while allowing uploads to overlap.
@@ -178,14 +190,20 @@ class GoogleDrivePayslipDocumentStore:
             raise
         except Exception as exc:
             raise PayslipDocumentStorageError("Payslip PDF storage is temporarily unavailable") from exc
-        self._folder_cache[key] = created
+        cache[key] = (created, monotonic() + _FOLDER_CACHE_SECONDS)
         return created
 
 
 def drive_gateway_from_environment():
-    """Build a write-capable Drive client from payslip-specific env vars."""
+    """Reuse the Drive transport and credentials within each worker thread."""
     credentials_path = drive_credentials_path()
     folder_id = drive_folder_id()
+    credential_file = Path(credentials_path).resolve()
+    stat = credential_file.stat()
+    configuration = (credential_file, stat.st_mtime_ns, stat.st_size, folder_id)
+    cached = getattr(_drive_clients, "gateway", None)
+    if cached is not None and _drive_clients.configuration == configuration:
+        return cached
     try:
         import httplib2
         from google_auth_httplib2 import AuthorizedHttp
@@ -201,7 +219,10 @@ def drive_gateway_from_environment():
     )
     transport = AuthorizedHttp(credentials, http=httplib2.Http(timeout=20))
     client = build("drive", "v3", http=transport, cache_discovery=False)
-    return GoogleDrivePayslipGateway(client, folder_id)
+    gateway = GoogleDrivePayslipGateway(client, folder_id)
+    _drive_clients.configuration = configuration
+    _drive_clients.gateway = gateway
+    return gateway
 
 
 class GoogleDrivePayslipGateway:
@@ -210,6 +231,7 @@ class GoogleDrivePayslipGateway:
     def __init__(self, client, root_folder_id: str):
         self._client = client
         self.root_folder_id = root_folder_id
+        self.folder_cache: dict[tuple[str, str], tuple[str, float]] = {}
 
     def _execute_read(self, request):
         """Retry a transient connection failure on a read-only Drive request."""

@@ -15,6 +15,7 @@ from endpoints.payroll import (
 
 from background import start_background_tasks
 from payslips.render_payslip import close_pdf_renderer
+from services.payroll.timing import PayrollTimingMiddleware
 
 
 @asynccontextmanager
@@ -30,6 +31,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Bespoke Payroll", lifespan=lifespan)
+app.add_middleware(PayrollTimingMiddleware)
 
 
 @app.get("/health")

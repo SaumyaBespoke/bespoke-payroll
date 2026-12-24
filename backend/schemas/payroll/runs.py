@@ -106,6 +106,7 @@ class CalculatePayrollRunResponse(BaseModel):
     pay_period: str
     generated_payslip_count: int
     skipped_employees: List[PayrollCalculationSkippedEmployee] = Field(default_factory=list)
+    failed_employees: List[PayrollCalculationSkippedEmployee] = Field(default_factory=list)
 
 
 class PayrollRunSummaryResponse(BaseModel):

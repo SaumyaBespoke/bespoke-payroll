@@ -5,14 +5,9 @@ import { DocumentPanel, DocumentWorkspace } from "../components/document-workspa
 import { money, monthName, request } from "../lib/api";
 import { useAction, useQuery } from "../lib/hooks";
 import { getPayrollReadiness, readinessLabels } from "../lib/payroll-data";
-import type { OptionalItem, PayrollReadiness } from "../lib/types";
+import type { GenerationJob, OptionalItem, PayrollReadiness } from "../lib/types";
 import { MonthlyItems } from "./employee-forms";
 
-type Generated = {
-  payroll_run_code: string;
-  generated_payslip_count: number;
-  skipped_employees: { employee_user_id: string; reason: string }[];
-};
 type Tab = "ready" | "blocked" | "generated";
 type Panel = { type: "add" } | { type: "edit"; employee: PayrollReadiness };
 
@@ -27,10 +22,9 @@ const lastDay = (period: string) => {
   return `${period}-${String(new Date(year, month, 0).getDate()).padStart(2, "0")}`;
 };
 
-export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: string; onSetup: (person: PayrollReadiness) => void; onDone: (result: Generated) => void; onBusy: (busy: boolean) => void }) {
+export function GeneratePayslips({ period, job, generationActive, onDone, onBusy, onSetup }: { period: string; job?: GenerationJob | null; generationActive: boolean; onSetup: (person: PayrollReadiness) => void; onDone: () => Promise<void>; onBusy: (busy: boolean) => void }) {
   const [selected, setSelected] = useState<string[] | null>(null);
   const [tab, setTab] = useState<Tab>("ready");
-  const [result, setResult] = useState<Generated>();
   const [panel, setPanel] = useState<Panel>();
   const [payDate, setPayDate] = useState({ period, value: lastDay(period) });
   const [saved, setSaved] = useState("");
@@ -38,8 +32,10 @@ export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: 
   // A new month starts again from its own last day.
   const paymentDate = payDate.period === period ? payDate.value : lastDay(period);
   const paymentDateValid = paymentDate >= `${period}-01` && paymentDate <= lastDay(period);
-  const readiness = useQuery(() => getPayrollReadiness(period), [period], "payroll-readiness");
+  const readiness = useQuery(() => getPayrollReadiness(period), [period], "payroll-readiness", undefined, true, 0);
   const inputs = useQuery(() => request<{ items: Record<string, OptionalItem[]> }>(`payroll/monthly-inputs/${period}`), [period], "monthly-inputs-all");
+  const result = generationActive ? undefined : job?.result;
+  const generating = action.busy || generationActive;
   const people = readiness.data?.employees ?? [];
   const groups: Record<Tab, PayrollReadiness[]> = {
     ready: people.filter(person => person.status === "ready"),
@@ -51,13 +47,12 @@ export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: 
   const ids = ready.filter(person => selected === null || selected.includes(person.employee_id)).map(person => person.employee_id);
   const canGenerate = readiness.data?.can_generate && !readiness.loading && !readiness.refreshing && !readiness.error && ids.length > 0 && ids.length <= 1000 && paymentDateValid;
 
-  function generate() {
-    setResult(undefined); setSaved(""); setPanel(undefined); onBusy(true);
+  function generate(employeeIds = ids, date = paymentDate) {
+    setSaved(""); setPanel(undefined); onBusy(true);
     void action.run(async () => {
-      const response = await request<Generated>("orchestration/payroll/generate", "POST", { pay_period: period, employee_user_ids: ids, payment_date: paymentDate });
-      setResult(response); setSelected(null);
-      await readiness.refresh(true);
-      onDone(response);
+      await request("orchestration/payroll/generate", "POST", { pay_period: period, employee_user_ids: employeeIds, payment_date: date, background: true });
+      setSelected(null);
+      await onDone();
     }).finally(() => onBusy(false));
   }
 
@@ -68,9 +63,9 @@ export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: 
         <p className="mt-1 text-sm text-muted">Pay period {periodDates(period)}{groups.blocked.length > 0 && ` · ${groups.blocked.length} ${groups.blocked.length === 1 ? "person needs" : "people need"} setup first`}</p>
       </div>
       <div className="flex flex-wrap items-end gap-2">
-        <Field label="Payment date" type="date" required min={`${period}-01`} max={lastDay(period)} value={paymentDate} disabled={action.busy || !ready.length} aria-invalid={!paymentDateValid} onChange={e => setPayDate({ period, value: e.target.value })} />
-        <Button variant="secondary" disabled={action.busy || !ready.length} onClick={() => { setSaved(""); setPanel({ type: "add" }); }}>Add bonus or deduction</Button>
-        <Button disabled={action.busy || !canGenerate} onClick={generate}>{action.busy ? "Creating payslips..." : `Generate ${ids.length || ""} payslip${ids.length === 1 ? "" : "s"}`}</Button>
+        <Field label="Payment date" type="date" required min={`${period}-01`} max={lastDay(period)} value={paymentDate} disabled={generating || !ready.length} aria-invalid={!paymentDateValid} onChange={e => setPayDate({ period, value: e.target.value })} />
+        <Button variant="secondary" disabled={generating || !ready.length} onClick={() => { setSaved(""); setPanel({ type: "add" }); }}>Add bonus or deduction</Button>
+        <Button disabled={generating || !canGenerate} onClick={() => generate()}>{generating ? "Creating payslips..." : `Generate ${ids.length || ""} payslip${ids.length === 1 ? "" : "s"}`}</Button>
       </div>
     </Card>
     {!paymentDateValid && <Notice error>Choose a payment date in {monthName(period)}.</Notice>}
@@ -80,11 +75,13 @@ export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: 
     {action.error && <Notice error>{action.error}</Notice>}
     {saved && <Notice>{saved}</Notice>}
     {ids.length > 1000 && <Notice error>Choose up to 1,000 people at a time.</Notice>}
-    {result && <Notice>{result.generated_payslip_count} draft payslips created. {result.skipped_employees.length > 0 && `${result.skipped_employees.length} skipped:`}
-      {result.skipped_employees.map(item => <span className="mt-1 block" key={item.employee_user_id}>{people.find(person => person.employee_id === item.employee_user_id)?.full_name ?? "Employee"}: {item.reason}</span>)}</Notice>}
+    {!!result?.failed_employees?.length && <Notice error>{result.failed_employees.length} payslip generations failed.
+      {result.failed_employees.map(item => <span className="mt-1 block" key={item.employee_user_id}>{people.find(person => person.employee_id === item.employee_user_id)?.full_name ?? "Employee"}: {item.reason}</span>)}
+      {job?.employee_user_ids.some(id => ready.some(person => person.employee_id === id)) && <Button variant="secondary" disabled={generating} onClick={() => generate(job.employee_user_ids.filter(id => ready.some(person => person.employee_id === id)), job.payment_date)}>Retry failed payslips</Button>}
+    </Notice>}
     {groups.blocked.length > 0 && tab !== "blocked" && <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-warning-soft p-3 text-sm">
       <span className="flex items-center gap-2 font-medium text-ink"><TriangleAlert size={17} className="shrink-0 text-warning" aria-hidden="true" /> {groups.blocked.length} {groups.blocked.length === 1 ? "person can\u2019t" : "people can\u2019t"} get a payslip yet because details are missing.</span>
-      <Button variant="secondary" disabled={action.busy} onClick={() => { setTab("blocked"); setPanel(undefined); }}>See who and fix</Button>
+      <Button variant="secondary" disabled={generating} onClick={() => { setTab("blocked"); setPanel(undefined); }}>See who and fix</Button>
     </div>}
     <DocumentWorkspace panel list={<>
       <div className="mb-3 flex flex-wrap gap-1" role="group" aria-label="Show">
@@ -92,13 +89,13 @@ export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: 
           <Button key={value} variant={tab === value ? "primary" : "ghost"} aria-pressed={tab === value} onClick={() => { setTab(value); setPanel(undefined); }}>{text} ({groups[value].length})</Button>)}
       </div>
       {visible.length > 0 && <Table headers={tab === "ready" ? [
-        <input key="all" type="checkbox" className="size-4 accent-brand align-middle" aria-label="Select everyone who is ready" checked={ids.length === ready.length} disabled={action.busy} onChange={e => setSelected(e.target.checked ? null : [])} />,
+        <input key="all" type="checkbox" className="size-4 accent-brand align-middle" aria-label="Select everyone who is ready" checked={ids.length === ready.length} disabled={generating} onChange={e => setSelected(e.target.checked ? null : [])} />,
         "Employee", "Extra this month", "",
       ] : ["Employee", tab === "blocked" ? "What is missing" : "Status", ...(tab === "blocked" ? [""] : [])]}>
         {visible.map(person => {
           const items = inputs.data?.items[person.employee_id] ?? [];
           return <tr key={person.employee_id} className={panel?.type === "edit" && panel.employee.employee_id === person.employee_id ? "bg-brand-soft" : ""}>
-            {tab === "ready" && <td className={td + " w-px"}><input type="checkbox" aria-label={`Select ${person.full_name}`} className="size-4 accent-brand align-middle" checked={ids.includes(person.employee_id)} disabled={action.busy}
+            {tab === "ready" && <td className={td + " w-px"}><input type="checkbox" aria-label={`Select ${person.full_name}`} className="size-4 accent-brand align-middle" checked={ids.includes(person.employee_id)} disabled={generating}
               onChange={e => setSelected(current => {
                 const previous = current ?? ready.map(item => item.employee_id);
                 return e.target.checked ? [...previous, person.employee_id] : previous.filter(id => id !== person.employee_id);
@@ -106,7 +103,7 @@ export function GeneratePayslips({ period, onDone, onBusy, onSetup }: { period: 
             <td className={td}><div className="font-semibold">{person.full_name}</div><div className="text-xs text-muted">{person.employee_code}</div></td>
             {tab === "ready" ? <>
               <td className={td}>{items.length ? items.map((item, i) => <div key={i} className="text-xs"><span className="font-semibold">{item.kind === "deduction" ? "−" : "+"}{money(item.amount)}</span> <span className="text-muted">{item.label}</span></div>) : <span className="text-muted">—</span>}</td>
-              <td className={td + " w-px text-right"}><Button variant="ghost" disabled={action.busy} aria-label={`Change extras for ${person.full_name}`} onClick={() => { setSaved(""); setPanel({ type: "edit", employee: person }); }}>{items.length ? "Change" : "Add"}</Button></td>
+              <td className={td + " w-px text-right"}><Button variant="ghost" disabled={generating} aria-label={`Change extras for ${person.full_name}`} onClick={() => { setSaved(""); setPanel({ type: "edit", employee: person }); }}>{items.length ? "Change" : "Add"}</Button></td>
             </> : <td className={td}><Badge status={readinessLabels[person.status] ?? person.status} />{tab === "blocked" && <span className="mt-1 block text-xs text-muted">{person.reason}</span>}</td>}
             {tab === "blocked" && <td className={td + " w-px text-right"}><Button aria-label={`Fix ${person.full_name}`} onClick={() => onSetup(person)}><Wrench size={15} /> Fix</Button></td>}
           </tr>;

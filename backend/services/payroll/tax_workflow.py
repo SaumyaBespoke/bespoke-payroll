@@ -119,6 +119,10 @@ def create_salary_only_tax_draft(
         employment_start_date=profile.employment_start_date,
         employment_end_date=profile.employment_end_date,
     )
+    # A published calculation can also cover missing earlier salary months.
+    payable_unpublished_periods = [period for period in periods
+        if period not in actuals and projection.monthly_earnings.get(period, Decimal("0")) > 0]
+    application_start = min(as_of_period, *payable_unpublished_periods) if payable_unpublished_periods else as_of_period
     snapshot = {
         "as_of_period": as_of_period,
         "salary_only": True,
@@ -129,7 +133,7 @@ def create_salary_only_tax_draft(
         "monthly_earnings": {period: str(amount) for period, amount in projection.monthly_earnings.items()},
         "actual_earnings_ytd": str(projection.actual_earnings_ytd),
         "projected_earnings_remaining": str(projection.projected_earnings_remaining),
-        "tds_application_start_period": as_of_period,
+        "tds_application_start_period": application_start,
         "policy_rules": policy.rules,
         "tax_breakdown": {
             "slab_tax": str(projection.slab_tax),
