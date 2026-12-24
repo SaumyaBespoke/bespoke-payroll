@@ -1,3 +1,5 @@
+import Image from "next/image";
+import bespokeLogo from "../assets/bespoke-logo.png";
 import {
   CalendarDays,
   ClipboardList,
@@ -7,7 +9,6 @@ import {
   Menu,
   Settings,
   Users,
-  Wallet,
   X,
   ChevronDown,
   UserRound,
@@ -103,16 +104,9 @@ export function Shell({
   );
   const sidebar = (
     <>
-      <div className="flex items-center gap-3 px-5 py-5">
-        <span className="grid size-10 place-items-center rounded-xl bg-linear-to-tr from-[#1d4ed8] via-[#3b82f6] to-[#2dd4bf] text-white">
-          <Wallet size={22} strokeWidth={1.7} />
-        </span>
-        <div>
-          <div className="text-base font-bold tracking-tight text-ink">
-            Bespoke
-          </div>
-          <div className="text-xs text-muted">Payroll</div>
-        </div>
+      <div className="px-5 py-5">
+        <Image src={bespokeLogo} alt="Bespoke" priority className="h-auto w-40 rounded-lg" />
+        <div className="mt-2 text-sm font-semibold text-muted">Payroll</div>
       </div>
       <nav
         aria-label="Main navigation"

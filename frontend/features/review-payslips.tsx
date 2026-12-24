@@ -176,7 +176,7 @@ export function ReviewPayslips({ id, onEditing, generationActive = false }: { id
         <p className="text-sm text-muted">Save your changes below, enter a correction reason and create the corrected draft. Review and approve it before publishing.</p>
         <h3 className="font-semibold">Salary</h3>
         <CompensationForm employee={{ employee_id: active.employee_user_id }} period={active.pay_period} />
-        <h3 className="border-t border-line pt-4 font-semibold">Extra pay and deductions this month</h3>
+        <h3 className="border-t border-line pt-4 font-semibold">Bonus or deduction this month</h3>
         <MonthlyItems employeeId={active.employee_user_id} period={active.pay_period} fixedPeriod />
         <div className="border-t border-line pt-4">
           <Field label="Correction reason (required)" value={reason} maxLength={500} placeholder="e.g. Education allowance added" onChange={e => setReason(e.target.value)} required disabled={action.busy} />

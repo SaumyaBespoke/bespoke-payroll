@@ -90,7 +90,7 @@ export function GeneratePayslips({ period, job, generationActive, onDone, onBusy
       </div>
       {visible.length > 0 && <Table headers={tab === "ready" ? [
         <input key="all" type="checkbox" className="size-4 accent-brand align-middle" aria-label="Select everyone who is ready" checked={ids.length === ready.length} disabled={generating} onChange={e => setSelected(e.target.checked ? null : [])} />,
-        "Employee", "Extra this month", "",
+        "Employee", "Bonus or deduction this month", "",
       ] : ["Employee", tab === "blocked" ? "What is missing" : "Status", ...(tab === "blocked" ? [""] : [])]}>
         {visible.map(person => {
           const items = inputs.data?.items[person.employee_id] ?? [];
@@ -102,8 +102,8 @@ export function GeneratePayslips({ period, job, generationActive, onDone, onBusy
               })} /></td>}
             <td className={td}><div className="font-semibold">{person.full_name}</div><div className="text-xs text-muted">{person.employee_code}</div></td>
             {tab === "ready" ? <>
-              <td className={td}>{items.length ? items.map((item, i) => <div key={i} className="text-xs"><span className="font-semibold">{item.kind === "deduction" ? "−" : "+"}{money(item.amount)}</span> <span className="text-muted">{item.label}</span></div>) : <span className="text-muted">—</span>}</td>
-              <td className={td + " w-px text-right"}><Button variant="ghost" disabled={generating} aria-label={`Change extras for ${person.full_name}`} onClick={() => { setSaved(""); setPanel({ type: "edit", employee: person }); }}>{items.length ? "Change" : "Add"}</Button></td>
+              <td className={td}>{items.length ? items.map((item, i) => <div key={i} className="text-xs"><span className="font-semibold">{item.kind === "deduction" ? "−" : "+"}{money(item.amount)}</span> <span className="text-muted">{item.label}</span></div>) : <span className="text-muted">None</span>}</td>
+              <td className={td + " w-px text-right"}><Button variant="ghost" disabled={generating} aria-label={`${items.length ? "Edit" : "Add"} bonus or deduction for ${person.full_name}`} onClick={() => { setSaved(""); setPanel({ type: "edit", employee: person }); }}>{items.length ? "Edit bonus/deduction" : "Add bonus/deduction"}</Button></td>
             </> : <td className={td}><Badge status={readinessLabels[person.status] ?? person.status} />{tab === "blocked" && <span className="mt-1 block text-xs text-muted">{person.reason}</span>}</td>}
             {tab === "blocked" && <td className={td + " w-px text-right"}><Button aria-label={`Fix ${person.full_name}`} onClick={() => onSetup(person)}><Wrench size={15} /> Fix</Button></td>}
           </tr>;
@@ -115,7 +115,7 @@ export function GeneratePayslips({ period, job, generationActive, onDone, onBusy
       </Empty>}
     </>} preview={panel?.type === "add" ? <AddComponents people={[...ready, ...groups.blocked]} readyIds={ready.map(person => person.employee_id)} period={period}
       onClose={() => setPanel(undefined)} onSaved={count => { setPanel(undefined); setSaved(`Saved for ${count} ${count === 1 ? "person" : "people"}. It will be on their ${monthName(period)} payslip.`); }} />
-      : panel?.type === "edit" ? <DocumentPanel title={panel.employee.full_name} subtitle={`Extra pay and deductions · ${monthName(period)} only`} onClose={() => setPanel(undefined)}>
+      : panel?.type === "edit" ? <DocumentPanel title={panel.employee.full_name} subtitle={`Bonus or deduction · ${monthName(period)} only`} onClose={() => setPanel(undefined)}>
         <MonthlyItems key={panel.employee.employee_id} employeeId={panel.employee.employee_id} period={period} fixedPeriod />
       </DocumentPanel> : undefined} />
   </section>;
@@ -157,7 +157,7 @@ function AddComponents({ people, readyIds, period, onClose, onSaved }: { people:
     });
   }
   return <DocumentPanel title="Add bonus or deduction" subtitle={`For ${monthName(period)} only. Optional.`} onClose={onClose} footer={<>
-    <Button variant="secondary" disabled={!complete || action.busy || added.length >= 19} onClick={addAnother}><Plus size={15} /> Add another</Button>
+    <Button variant="secondary" disabled={!complete || action.busy || added.length >= 19} onClick={addAnother}><Plus size={15} /> Add another bonus or deduction</Button>
     <Button disabled={action.busy || !(complete || (added.length && !started))} onClick={save}>{action.busy ? "Saving..." : "Save"}</Button>
   </>}>
     <div className="space-y-4">

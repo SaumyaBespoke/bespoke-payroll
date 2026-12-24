@@ -77,8 +77,8 @@ function ItemEditor({
             <dd className="font-medium">{item.kind === "deduction" ? "−" : "+"}{money(item.amount)}</dd>
           </div>)}
         </dl>
-      ) : <p className="text-sm text-muted">Nothing extra this month.</p>}
-      <Button variant="secondary" onClick={() => setEditing(true)}>Change</Button>
+      ) : <p className="text-sm text-muted">No bonus or deduction this month.</p>}
+      <Button variant="secondary" onClick={() => setEditing(true)}>Edit bonus or deduction</Button>
     </section>
   );
   return (
@@ -100,7 +100,7 @@ function ItemEditor({
           );
           setEditing(false);
           onSaved?.();
-        }, "Monthly items saved");
+        }, "Bonus and deductions saved");
       }}
     >
       {items.map((item, i) => (
@@ -122,8 +122,8 @@ function ItemEditor({
               update(i, { kind: e.target.value as OptionalItem["kind"] })
             }
           >
-            <option value="earning">Add to pay</option>
-            <option value="deduction">Deduct from pay</option>
+            <option value="earning">Adds to pay</option>
+            <option value="deduction">Takes from pay</option>
           </Select>
           <Field
             label="Amount (INR)"
@@ -145,25 +145,25 @@ function ItemEditor({
       ))}
       {!items.length && (
         <p className="rounded-lg bg-canvas p-4 text-sm text-muted">
-          Nothing extra has been added for this month.
+          No bonus or deduction has been added for this month.
         </p>
       )}
       <div className="space-y-2">
-        <p className="text-sm font-semibold">Add something</p>
+        <p className="text-sm font-semibold">Add to this month&apos;s payslip</p>
         <div className="flex flex-wrap gap-2">
           <Button
             variant="secondary"
             disabled={items.length >= 100}
             onClick={() => setItems([...items, { label: "", kind: "earning", amount: "" }])}
           >
-            <Plus size={15} /> Add earning
+            <Plus size={15} /> Add bonus or extra pay
           </Button>
           <Button
             variant="secondary"
             disabled={items.length >= 100}
             onClick={() => setItems([...items, { label: "", kind: "deduction", amount: "" }])}
           >
-            <Plus size={15} /> Add deduction
+            <Plus size={15} /> Add deduction from pay
           </Button>
         </div>
       </div>

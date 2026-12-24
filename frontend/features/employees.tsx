@@ -179,7 +179,7 @@ export function Employees({ initialSearch = "" }: { initialSearch?: string }) {
                     ["profile", "Profile"],
                     ["tax", "Tax"],
                     ["compensation", "Salary"],
-                    ["items", "Extra pay & deductions"],
+                    ["items", "Bonus & deductions"],
                     ["history", "Payslips"],
                   ] as const
                 ).map(([key, name]) => (
@@ -208,7 +208,7 @@ export function Employees({ initialSearch = "" }: { initialSearch?: string }) {
             <CompensationForm employee={employee} onSaved={() => saved(`${employee.full_name}: salary structure saved.`)} />
           </div>
           <div hidden={modal !== "items"}>
-            <MonthlyItems employeeId={employee.employee_id} onSaved={() => saved(`${employee.full_name}: monthly adjustments saved.`)} />
+            <MonthlyItems employeeId={employee.employee_id} onSaved={() => saved(`${employee.full_name}: bonus and deductions saved.`)} />
           </div>
           <div hidden={modal !== "history"}>
             <EmployeeHistory employee={employee} />

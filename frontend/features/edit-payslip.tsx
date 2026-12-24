@@ -85,7 +85,7 @@ function EditForm({ slip, runId, lines, onDirty, onCancel, onSaved }: { slip: Sl
     });
   }
   function recalculate() {
-    if (changed && !window.confirm("Discard the unsaved changes and recalculate from the saved salary and monthly adjustments?")) return;
+    if (changed && !window.confirm("Discard the unsaved changes and recalculate from the saved salary and this month's bonus and deductions?")) return;
     void action.run(async () => {
       const response = await request<{ generated_payslip_count: number; skipped_employees: { reason: string }[] }>(`payslips/${slip.payslip_code}/regenerate`, "POST", {});
       if (!response.generated_payslip_count) throw new Error(response.skipped_employees[0]?.reason ?? "No draft was created");
@@ -113,7 +113,7 @@ function EditForm({ slip, runId, lines, onDirty, onCancel, onSaved }: { slip: Sl
   return <form className="space-y-6" onSubmit={event => { event.preventDefault(); save(); }}>
     <p className="text-sm text-muted">Changes here affect this {monthName(slip.pay_period)} payslip only, not the regular salary.</p>
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-canvas p-3 text-sm">
-      <p className="min-w-0 flex-1 basis-52"><span className="font-semibold">Has the saved salary changed?</span> <span className="text-muted">Create a draft from the saved salary and this month&apos;s adjustments.</span></p>
+      <p className="min-w-0 flex-1 basis-52"><span className="font-semibold">Has the saved salary changed?</span> <span className="text-muted">Create a draft from the saved salary and this month&apos;s bonus and deductions.</span></p>
       <Button variant="secondary" disabled={action.busy} onClick={recalculate}><RefreshCw size={15} /> Work it out again</Button>
     </div>
     {group("earnings", "Earnings", "Add an earning")}

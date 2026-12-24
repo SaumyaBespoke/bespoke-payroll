@@ -18,6 +18,7 @@ import {
   Table,
   td,
 } from "../components/ui";
+import { dayName, savedNextRun } from "../lib/schedule";
 import type { Section } from "../components/shell";
 import { request, label, month, query } from "../lib/api";
 import { useQuery } from "../lib/hooks";
@@ -231,12 +232,12 @@ export function Dashboard({
             <div className="mt-5 h-7 w-32 animate-pulse rounded bg-canvas motion-reduce:animate-none" />
           ) : (
             <div className="mt-5 text-xl font-semibold">
-              {dateLabel(schedule.data?.next_date)}
+              {dateLabel(schedule.data?.enabled ? savedNextRun(schedule.data).date : null)}
             </div>
           )}
           <p className="mt-2 text-sm text-muted">
             {schedule.data?.enabled
-              ? `Drafts are generated on day ${schedule.data.day_of_month} each month.`
+              ? `Drafts are created on the ${dayName(schedule.data.day_of_month)} of each month, just after midnight.`
               : "Automatic draft generation is disabled."}
           </p>
           {schedule.error && (
