@@ -15,7 +15,7 @@ from threading import Lock, Thread
 
 ROOT = Path(__file__).resolve().parent
 TEMPLATES_DIR = ROOT / "templates"
-LOGO_PATH = TEMPLATES_DIR / "logo.jpeg"
+LOGO_PATH = TEMPLATES_DIR / "bespoke-logo.png"
 
 
 MONEY = Decimal("0.01")
@@ -84,7 +84,7 @@ def render_template(template_name: str, context: dict) -> str:
     logo_uri = ""
     if LOGO_PATH.exists():
         encoded = base64.b64encode(LOGO_PATH.read_bytes()).decode("ascii")
-        logo_uri = f"data:image/jpeg;base64,{encoded}"
+        logo_uri = f"data:image/png;base64,{encoded}"
     render_context = {**context, "logo_uri": logo_uri}
     template = TEMPLATE_ENV.get_template(template_name)
     return template.render(**render_context)

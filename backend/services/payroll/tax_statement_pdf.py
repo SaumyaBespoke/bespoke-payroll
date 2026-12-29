@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import re
 from uuid import uuid4
 
+from payslips.employer import employer_details
 from payslips.render_payslip import ROOT as PAYSLIP_ROOT
 from payslips.render_payslip import render_pdf, render_template
 from fastapi import HTTPException
@@ -52,6 +53,7 @@ def _render_tax_statement(computation, employee_name: str, output_path: Path, *,
     snapshot = computation.calculation_snapshot or {}
     breakdown = snapshot.get("tax_breakdown") or {}
     context = {
+        "employer": employer_details(),
         "preview": preview,
         "employee_name": employee_name, "tax_year": computation.tax_year, "version": computation.version,
         "tax_regime": str(snapshot.get("tax_regime") or "new").title(),

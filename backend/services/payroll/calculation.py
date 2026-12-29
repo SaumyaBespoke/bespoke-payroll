@@ -5,6 +5,7 @@ import logging
 from contextlib import closing
 from datetime import datetime, timezone
 from dataclasses import dataclass
+from payslips.employer import employer_details
 from decimal import Decimal, ROUND_HALF_UP
 from time import perf_counter
 import os
@@ -184,14 +185,7 @@ def _build_snapshot(
     masked_account = f"XXXX-{account_number[-4:]}" if account_number else "N/A"
     return {
         "is_demo": employee.is_demo,
-        "employer": {
-            "name": os.getenv("PAYROLL_EMPLOYER_NAME", "Bespoke Technology Co"),
-            "address_lines": [
-                line.strip()
-                for line in os.getenv("PAYROLL_EMPLOYER_ADDRESS", "Bengaluru, Karnataka|India").split("|")
-                if line.strip()
-            ],
-        },
+        "employer": employer_details(),
         "employee": {
             "full_name": employee.full_name,
             "employee_code": str(employee.employee_code),

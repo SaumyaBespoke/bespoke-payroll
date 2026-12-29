@@ -1,0 +1,17 @@
+        <div class="brand">
+          <div class="logoBox">
+            {% if logo_uri %}
+              <img class="logoImage" src="{{ logo_uri }}" alt="{{ employer.name }} logo" />
+            {% else %}
+              <div class="logoMark">{{ employer.name[:1] }}</div>
+            {% endif %}
+          </div>
+          <div class="brandText">
+            <div class="employerName">{{ employer.name }}</div>
+            <div class="employerAddress">
+              {% for line in employer.address_lines %}
+                <div>{{ line }}</div>
+              {% endfor %}
+            </div>
+          </div>
+        </div>
